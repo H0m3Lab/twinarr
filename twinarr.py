@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import html
 import http.cookiejar
+import ipaddress
 import json
 import logging
 import os
@@ -31,7 +32,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 USER_AGENT = f"Twinarr/{VERSION}"
 SEEDING_STATES = {"uploading", "stalledUP", "forcedUP", "queuedUP"}
 CHECKING_STATES = {"checkingUP", "checkingDL", "checkingResumeData", "moving", "allocating", "metaDL"}
@@ -136,6 +137,8 @@ class Config:
         self.data_dir = env("DATA_DIR", "/data")
         self.ui_port = int(env("UI_PORT", "8383"))
         self.ui_password = env("UI_PASSWORD")
+        # without a UI password: extra host names the page may be opened under (IPs and localhost always work)
+        self.allowed_hosts = [h.strip().lower() for h in env("ALLOWED_HOSTS", "").split(",") if h.strip()]
 
     def problems(self):
         out = []
@@ -1118,9 +1121,22 @@ class Web(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def authed(self):
-        pw = current_config().ui_password
+        cfg = current_config()
+        pw = cfg.ui_password
         if not pw:
-            return True
+            # no login: answer only under an IP address or a known name, so a DNS-rebinding web page
+            # (its own name pointing at this server) can neither read the page nor pass same_origin()
+            host = (urllib.parse.urlsplit("//" + self.headers.get("Host", "")).hostname or "").lower()
+            try:
+                ipaddress.ip_address(host)
+                return True
+            except ValueError:
+                pass
+            if host == "localhost" or host in cfg.allowed_hosts:
+                return True
+            self.send(403, f"unknown host name {host!r}: open Twinarr by IP address, add the name to "
+                           "ALLOWED_HOSTS, or set UI_PASSWORD", "text/plain")
+            return False
         got = self.headers.get("Authorization", "")
         if got.startswith("Basic "):
             try:

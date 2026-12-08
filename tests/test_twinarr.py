@@ -574,6 +574,30 @@ class WebUI(unittest.TestCase):
         self.assertEqual((cfg.run_at, cfg.mode, cfg.sources), ("04:45", "inject", ["one.example", "two.example"]))
         self.assertIn("Not saved", self.req("/settings", {"run_at": "99:00", "mode": "report"})[1])
 
+    def test_no_password_refuses_unknown_host_names(self):
+        """Without UI_PASSWORD only IPs, localhost and ALLOWED_HOSTS work (DNS rebinding)."""
+        import http.client
+        old = os.environ.get("ALLOWED_HOSTS")
+        os.environ.update({"UI_PASSWORD": "", "ALLOWED_HOSTS": "twinarr.lan"})
+        try:
+            def get(host):
+                c = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=10)
+                c.request("GET", "/", headers={"Host": host})
+                r = c.getresponse()
+                r.read()
+                c.close()
+                return r.status
+            self.assertEqual(get("rebind.attacker.example:8383"), 403)
+            self.assertEqual(get("127.0.0.1:8383"), 200)
+            self.assertEqual(get("localhost"), 200)
+            self.assertEqual(get("TwinArr.lan:8383"), 200)
+        finally:
+            if old is None:
+                os.environ.pop("ALLOWED_HOSTS", None)
+            else:
+                os.environ["ALLOWED_HOSTS"] = old
+            os.environ["UI_PASSWORD"] = "pw"
+
 
 if __name__ == "__main__":
     unittest.main()

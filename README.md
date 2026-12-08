@@ -74,6 +74,7 @@ Values saved on the settings page (run time, mode, main trackers, reseed-to site
 | `PROWLARR_URL` / `PROWLARR_APIKEY` | empty | Lets the settings page list your Prowlarr indexers to reseed to |
 | `UI_PORT` | `8383` | Web page port |
 | `UI_PASSWORD` | empty | If set, the web page asks for it (any user name). Without it, keep the port on your home network |
+| `ALLOWED_HOSTS` | empty | Without `UI_PASSWORD`: extra host names the page may be opened under (IP addresses and `localhost` always work; other names are refused against DNS rebinding) |
 | `MODE` | `report` | `report` = log matches only; `inject` = add them to qBittorrent |
 | `SOURCE_TRACKERS` | empty | Parts of announce host names, comma separated. Seeding torrents from these get searched |
 | `TARGETS` | empty | `name\|torznab_url`, comma separated. The indexers to search, if you don't pick them from Prowlarr |

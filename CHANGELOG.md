@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-08
+
+### Security
+- Without `UI_PASSWORD`, a web page using DNS rebinding (its own host name pointing at your server) could pass the
+  same-origin check and change settings or start runs. The page now only answers under an IP address, `localhost`
+  or a name in the new `ALLOWED_HOSTS`.
+
 ## [0.4.0] - 2026-11-27
 
 ### Added
