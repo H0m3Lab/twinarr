@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import html
 import http.cookiejar
+import http.cookies
 import ipaddress
 import json
 import logging
@@ -33,7 +34,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.2"
+VERSION = "0.5.0"
 USER_AGENT = f"Twinarr/{VERSION}"
 SEEDING_STATES = {"uploading", "stalledUP", "forcedUP", "queuedUP"}
 CHECKING_STATES = {"checkingUP", "checkingDL", "checkingResumeData", "moving", "allocating", "metaDL"}
@@ -592,6 +593,10 @@ SCHEMA = [
     """CREATE TABLE IF NOT EXISTS runs (
         id INTEGER PRIMARY KEY, started_at TEXT, finished_at TEXT, trigger TEXT, mode TEXT,
         sources INTEGER, searches INTEGER, matches INTEGER, added INTEGER, error TEXT)""",
+    # web login (0.5.0): one row; the primary key makes "first person to set it wins" atomic
+    """CREATE TABLE IF NOT EXISTS login (
+        id INTEGER PRIMARY KEY CHECK (id = 1), user TEXT NOT NULL, pw_hash TEXT NOT NULL,
+        session_key TEXT NOT NULL, created_at TEXT)""",
 ]
 
 
@@ -956,7 +961,9 @@ td,th{padding:6px 10px;border-bottom:1px solid var(--line);text-align:left;verti
 .mut{color:var(--mut)}.wrap{word-break:break-all}.scroll{overflow-x:auto}.warn{background:var(--warn);color:#fff;padding:10px;border-radius:8px;margin:10px 0}
 .ok{color:var(--ok);font-weight:600}.bad{color:var(--warn);font-weight:600}.note{background:var(--card);border:1px solid var(--acc);padding:10px;border-radius:8px;margin:10px 0}
 form .row{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:8px 0}
-input[type=text],input[type=time],select{padding:6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);max-width:100%}
+nav form{display:inline}nav button{background:none;color:var(--acc);padding:0;font:inherit;text-decoration:underline}
+.login{max-width:360px;margin:40px auto}.login input{width:100%;box-sizing:border-box;margin:4px 0 10px}
+input[type=text],input[type=password],input[type=time],select{padding:6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);max-width:100%}
 button{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:10px 18px;font-size:15px;cursor:pointer}button:disabled{opacity:.5;cursor:default}"""
 
 STATUS_LABEL = {"seeding": ("ok", "seeding"), "checking": ("mut", "checking data"),
@@ -968,12 +975,18 @@ def esc(v):
     return html.escape("" if v is None else str(v))
 
 
-def page(title, body, refresh=False):
+def page(title, body, refresh=False, nav=True):
     meta = "<meta http-equiv='refresh' content='15'>" if refresh else ""
+    links = ""
+    if nav:
+        links = "<nav><a href='/'>Status</a><a href='/settings'>Settings</a>"
+        if not current_config().ui_password and get_login():
+            links += "<form method='post' action='/logout'><button>Sign out</button></form>"
+        links += "</nav>"
     return (f"<!doctype html><html lang='en'><head><meta charset='utf-8'>"
             f"<meta name='viewport' content='width=device-width,initial-scale=1'>{meta}<title>{esc(title)}</title>"
             f"<style>{CSS}</style></head><body><main>"
-            f"<nav><a href='/'>Status</a><a href='/settings'>Settings</a></nav>{body}"
+            f"{links}{body}"
             f"<p class='mut'>Twinarr {VERSION} · by H0m3Lab</p></main></body></html>")
 
 
@@ -1114,8 +1127,136 @@ def save_settings(form):
         c.close()
 
 
+# --------------------------------------------------------------------------- web login
+# 0.5.0: with no UI_PASSWORD, the first person to open the page creates the admin login (user + password);
+# everyone after that gets a sign-in page. The password is kept only as a PBKDF2 hash; a signed cookie keeps
+# you signed in. `twinarr.py reset-login` clears it, so the next visitor creates a new one.
+
+PBKDF2_ITER = 600_000
+SESSION_DAYS = 30
+COOKIE = "twinarr_session"
+USER_RE = re.compile(r"[A-Za-z0-9._@-]{1,64}")
+MIN_PW = 12
+FAILS = {}  # client address -> [failed sign-ins, time of the first one]
+FAILS_LOCK = threading.Lock()
+MAX_FAILS, FAIL_WINDOW = 10, 900
+
+
+def hash_pw(pw, salt=None, iterations=PBKDF2_ITER):
+    salt = salt if salt is not None else secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, iterations)
+    return f"pbkdf2_sha256${iterations}${salt.hex()}${digest.hex()}"
+
+
+def check_pw(pw, stored):
+    try:
+        algo, iterations, salt, _ = stored.split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        return hmac.compare_digest(hash_pw(pw, bytes.fromhex(salt), int(iterations)), stored)
+    except ValueError:
+        return False
+
+
+def get_login(c=None):
+    """(user, pw_hash, session_key) or None while nobody has set up the login yet."""
+    own = c is None
+    c = c or db_conn()
+    try:
+        return c.execute("SELECT user, pw_hash, session_key FROM login WHERE id = 1").fetchone()
+    finally:
+        if own:
+            c.close()
+
+
+def create_login(user, pw):
+    """Save the first login and return its session key, or None if someone already set one (first one wins)."""
+    key = secrets.token_hex(32)
+    c = db_conn()
+    try:
+        c.execute("INSERT INTO login VALUES (1, ?, ?, ?, ?)", (user, hash_pw(pw), key, now()))
+        c.commit()
+        return key
+    except sqlite3.IntegrityError:
+        return None
+    finally:
+        c.close()
+
+
+def end_all_sessions():
+    """New session key: every signed-in browser (and any copied cookie) has to sign in again."""
+    c = db_conn()
+    try:
+        c.execute("UPDATE login SET session_key = ? WHERE id = 1", (secrets.token_hex(32),))
+        c.commit()
+    finally:
+        c.close()
+
+
+def make_session(user, key, days=SESSION_DAYS):
+    msg = f"{user}|{int(time.time()) + days * 86400}"
+    sig = hmac.new(bytes.fromhex(key), msg.encode(), hashlib.sha256).hexdigest()
+    return base64.urlsafe_b64encode(f"{msg}|{sig}".encode()).decode()
+
+
+def session_ok(value, login):
+    """True if the cookie was signed with the current login's key, is for its user and has not expired."""
+    if not value or not login:
+        return False
+    try:
+        user, exp, sig = base64.urlsafe_b64decode(value.encode()).decode().rsplit("|", 2)
+        want = hmac.new(bytes.fromhex(login[2]), f"{user}|{exp}".encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, want) and user == login[0] and int(exp) > time.time()
+    except (ValueError, UnicodeDecodeError):
+        return False
+
+
+def too_many_fails(addr):
+    with FAILS_LOCK:
+        n, first = FAILS.get(addr, (0, 0))
+        if time.time() - first > FAIL_WINDOW:
+            FAILS.pop(addr, None)
+            return False
+        return n >= MAX_FAILS
+
+
+def note_attempt(addr):
+    """Count a sign-in attempt before the password check, so parallel attempts cannot pass the limit
+    (a successful sign-in clears the count)."""
+    with FAILS_LOCK:
+        n, first = FAILS.get(addr, (0, 0))
+        if time.time() - first > FAIL_WINDOW:
+            n, first = 0, time.time()
+        FAILS[addr] = (n + 1, first)
+
+
+def setup_page(msg=""):
+    err = f"<div class='warn'>{esc(msg)}</div>" if msg else ""
+    return page("Twinarr: create admin login", (
+        "<div class='login'><h1>Welcome to Twinarr</h1>"
+        "<p>No login is set up yet. Choose the admin user name and password for this page. "
+        "<b>The first person to do this sets it.</b></p>" + err +
+        "<form method='post' action='/setup'>"
+        "<label>User name<input type='text' name='user' autocomplete='username' required maxlength='64'></label>"
+        f"<label>Password (at least {MIN_PW} characters)"
+        "<input type='password' name='pw' autocomplete='new-password' required></label>"
+        "<label>Password again<input type='password' name='pw2' autocomplete='new-password' required></label>"
+        "<button>Create login</button></form></div>"), nav=False)
+
+
+def login_page(msg=""):
+    err = f"<div class='warn'>{esc(msg)}</div>" if msg else ""
+    return page("Twinarr: sign in", (
+        "<div class='login'><h1>Twinarr</h1>" + err +
+        "<form method='post' action='/login'>"
+        "<label>User name<input type='text' name='user' autocomplete='username' required></label>"
+        "<label>Password<input type='password' name='pw' autocomplete='current-password' required></label>"
+        "<button>Sign in</button></form></div>"), nav=False)
+
+
 class Web(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30  # a client that stops sending mid-request cannot hold a thread forever
 
     def log_message(self, *a):
         pass
@@ -1132,28 +1273,63 @@ class Web(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def host_ok(self, cfg):
+        """While no login exists: answer only under an IP address or a known name, so a DNS-rebinding web
+        page (its own name pointing at this server) can neither use the page nor claim the first login."""
+        host = (urllib.parse.urlsplit("//" + self.headers.get("Host", "")).hostname or "").lower()
+        try:
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            pass
+        if host == "localhost" or host in cfg.allowed_hosts:
+            return True
+        self.send(403, f"unknown host name {host!r}: open Twinarr by IP address or add the name to "
+                       "ALLOWED_HOSTS", "text/plain")
+        return False
+
+    def redirect(self, where, cookie=None):
+        self.send(303, "", headers={"Location": where, **({"Set-Cookie": cookie} if cookie else {})})
+
+    def cookie(self):
+        jar = http.cookies.SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie", ""))
+        except http.cookies.CookieError:
+            return ""
+        return jar[COOKIE].value if COOKIE in jar else ""
+
+    def session_cookie(self, value, max_age):
+        # Secure when the page came through an https reverse proxy (the browser then never sends it over http)
+        secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
+        return f"{COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}"
+
+    def read_form(self):
+        try:
+            n = max(0, min(int(self.headers.get("Content-Length") or 0), 64 * 1024))
+        except ValueError:
+            n = 0
+        return urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True)
+
     def authed(self):
         cfg = current_config()
         pw = cfg.ui_password
         if not pw:
-            # no login: answer only under an IP address or a known name, so a DNS-rebinding web page
-            # (its own name pointing at this server) can neither read the page nor pass same_origin()
-            host = (urllib.parse.urlsplit("//" + self.headers.get("Host", "")).hostname or "").lower()
-            try:
-                ipaddress.ip_address(host)
+            login = get_login()
+            if login is None:  # first start: send everyone to "create admin login"
+                if self.host_ok(cfg):
+                    self.redirect("/setup")
+                return False
+            if session_ok(self.cookie(), login):
                 return True
-            except ValueError:
-                pass
-            if host == "localhost" or host in cfg.allowed_hosts:
-                return True
-            self.send(403, f"unknown host name {host!r}: open Twinarr by IP address, add the name to "
-                           "ALLOWED_HOSTS, or set UI_PASSWORD", "text/plain")
+            self.redirect("/login")
             return False
+        # UI_PASSWORD set (older setups): browser basic auth, any user name
         got = self.headers.get("Authorization", "")
         if got.startswith("Basic "):
             try:
                 user_pw = base64.b64decode(got[6:]).decode("utf-8", "replace")
-                if hmac.compare_digest(user_pw.split(":", 1)[-1], pw):
+                if hmac.compare_digest(user_pw.split(":", 1)[-1].encode(), pw.encode()):
                     return True
             except ValueError:
                 pass
@@ -1169,6 +1345,18 @@ class Web(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.send(200, "ok", "text/plain")
+        if self.path in ("/setup", "/login"):
+            cfg = current_config()
+            login = None if cfg.ui_password else get_login()
+            if cfg.ui_password:
+                return self.redirect("/")
+            if self.path == "/setup" and login:
+                return self.redirect("/login")
+            if self.path == "/login" and not login:
+                return self.redirect("/setup")
+            if self.path == "/setup":
+                return self.send(200, setup_page()) if self.host_ok(cfg) else None
+            return self.send(200, login_page())
         if not self.authed():
             return
         try:
@@ -1182,12 +1370,13 @@ class Web(BaseHTTPRequestHandler):
             return self.send(500, "error, see the container log", "text/plain")
 
     def do_POST(self):
+        if self.path in ("/setup", "/login", "/logout"):
+            return self.login_post()
         if not self.authed():
             return
         if not self.same_origin():
             return self.send(403, "cross-site request refused", "text/plain")
-        n = min(int(self.headers.get("Content-Length") or 0), 64 * 1024)
-        form = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True)
+        form = self.read_form()
         if self.path == "/settings":
             return self.send(200, settings_page(save_settings(form)))
         if self.path == "/run":
@@ -1198,11 +1387,61 @@ class Web(BaseHTTPRequestHandler):
             return self.send(303, "", headers={"Location": "/"})
         return self.send(404, "not found", "text/plain")
 
+    def login_post(self):
+        cfg = current_config()
+        if cfg.ui_password:
+            return self.redirect("/")
+        if not self.same_origin():
+            return self.send(403, "cross-site request refused", "text/plain")
+        form = self.read_form()
+        field = lambda k: (form.get(k) or [""])[0]  # noqa: E731
+        if self.path == "/logout":
+            if session_ok(self.cookie(), get_login()):  # only a signed-in browser may sign everyone out
+                end_all_sessions()
+            return self.redirect("/login", self.session_cookie("", 0))
+        if self.path == "/setup":
+            if not self.host_ok(cfg):
+                return
+            if get_login():
+                return self.redirect("/login")
+            user, pw = field("user").strip(), field("pw")
+            if not USER_RE.fullmatch(user):
+                return self.send(200, setup_page("User name: 1-64 letters, digits, dot, dash, underscore or @."))
+            if len(pw) < MIN_PW:
+                return self.send(200, setup_page(f"The password needs at least {MIN_PW} characters."))
+            if pw != field("pw2"):
+                return self.send(200, setup_page("The two passwords are different."))
+            key = create_login(user, pw)
+            if not key:
+                return self.redirect("/login")  # someone else was a moment faster
+            log.info("web login created for user %s", user)
+            return self.redirect("/", self.session_cookie(make_session(user, key), SESSION_DAYS * 86400))
+        # /login
+        login = get_login()
+        if not login:
+            return self.redirect("/setup")
+        addr = self.client_address[0]
+        if too_many_fails(addr):
+            return self.send(429, login_page("Too many failed sign-ins. Wait 15 minutes."))
+        note_attempt(addr)
+        user, pw = field("user").strip(), field("pw")
+        if hmac.compare_digest(user.encode(), login[0].encode()) & check_pw(pw, login[1]):
+            with FAILS_LOCK:
+                FAILS.pop(addr, None)
+            return self.redirect("/", self.session_cookie(make_session(login[0], login[2]), SESSION_DAYS * 86400))
+        log.warning("web sign-in failed from %s", addr)
+        return self.send(200, login_page("Wrong user name or password."))
+
+
+def reset_login(c):
+    c.execute("DELETE FROM login")
+    c.commit()
+
 
 def main(argv=None):
     global DB_PATH
     ap = argparse.ArgumentParser(description="Twinarr: seed the same torrent on more trackers.")
-    ap.add_argument("command", nargs="?", default="daemon", choices=["daemon", "once", "status"])
+    ap.add_argument("command", nargs="?", default="daemon", choices=["daemon", "once", "status", "reset-login"])
     ap.add_argument("--version", action="version", version=VERSION)
     args = ap.parse_args(argv)
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -1214,6 +1453,10 @@ def main(argv=None):
     if args.command == "status":
         status(c)
         return 0
+    if args.command == "reset-login":
+        reset_login(c)
+        print("Web login removed. The next person to open the page creates a new one.")
+        return 0
     cfg = current_config(c)
     c.close()
     log.info("Twinarr %s", VERSION)
@@ -1223,7 +1466,8 @@ def main(argv=None):
         return 1 if last and last[0] else 0
     threading.Thread(target=scheduler, daemon=True).start()
     log.info("web UI on port %d%s, daily run at %s", cfg.ui_port,
-             "" if cfg.ui_password else " (no UI_PASSWORD: keep it on your home network)", cfg.run_at)
+             "" if cfg.ui_password or get_login() else " (no login yet: the first person to open the page creates it)",
+             cfg.run_at)
     ThreadingHTTPServer(("0.0.0.0", cfg.ui_port), Web).serve_forever()
 
 

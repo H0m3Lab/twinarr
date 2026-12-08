@@ -44,8 +44,10 @@ docker compose up -d --build
 docker compose logs -f twinarr
 ```
 
-Open `http://<server>:8383`, pick your sites on **Settings**, and press **Run now** on the status
-page. It starts in **report mode**: it searches and logs `MATCH ...` lines but adds nothing. From the
+Open `http://<server>:8383`. The first time, it asks you to **create the admin login** (user name +
+password, at least 12 characters): the first person to open the page sets it, so do this right after the
+first start. After that the page asks everyone to sign in. Then pick your sites on **Settings** and press
+**Run now** on the status page. It starts in **report mode**: it searches and logs `MATCH ...` lines but adds nothing. From the
 command line:
 
 ```bash
@@ -54,6 +56,9 @@ docker compose run --rm twinarr status   # searches by outcome, twins by status
 ```
 
 When the matches look right, switch the mode to **inject** on the settings page.
+
+Forgot the password? `docker compose exec twinarr python twinarr.py reset-login` removes the login; the next
+person to open the page creates a new one.
 
 Values saved on the settings page (run time, mode, main trackers, reseed-to sites) are stored in
 `twinarr.db` and win over the environment variables below, which are the starting defaults.
@@ -73,8 +78,8 @@ Values saved on the settings page (run time, mode, main trackers, reseed-to site
 |---|---|---|
 | `PROWLARR_URL` / `PROWLARR_APIKEY` | empty | Lets the settings page list your Prowlarr indexers to reseed to |
 | `UI_PORT` | `8383` | Web page port |
-| `UI_PASSWORD` | empty | If set, the web page asks for it (any user name). Without it, keep the port on your home network |
-| `ALLOWED_HOSTS` | empty | Without `UI_PASSWORD`: extra host names the page may be opened under (IP addresses and `localhost` always work; other names are refused against DNS rebinding) |
+| `UI_PASSWORD` | empty | Older setups: if set, the browser's own login box asks for it (any user name) instead of the built-in login. Leave empty to use the built-in login (created on first start) |
+| `ALLOWED_HOSTS` | empty | Host names the "create admin login" page may be opened under before the login exists (IP addresses and `localhost` always work; other names are refused, so a DNS-rebinding web page cannot claim it) |
 | `MODE` | `report` | `report` = log matches only; `inject` = add them to qBittorrent |
 | `SOURCE_TRACKERS` | empty | Parts of announce host names, comma separated. Seeding torrents from these get searched |
 | `TARGETS` | empty | `name\|torznab_url`, comma separated. The indexers to search, if you don't pick them from Prowlarr |

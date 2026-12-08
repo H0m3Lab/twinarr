@@ -28,11 +28,13 @@ One file, `twinarr.py`:
   the saved run time; the web **Run now** button starts it in a thread.
 - Web UI (`Web`, `ThreadingHTTPServer`, port `UI_PORT` 8383): `status_page`, `settings_page` /
   `save_settings` (lists `tracker_hosts` from qBittorrent and `prowlarr_indexers`), `/run`, `/health`.
-  Optional basic auth (`UI_PASSWORD`); POSTs need a same-origin `Origin`/`Referer`.
+  Built-in login (0.5.0): `login` table (one row), first visitor creates it on `/setup` (only under an IP,
+  `localhost` or `ALLOWED_HOSTS`), then `/login` + signed cookie (`make_session` / `session_ok`), `/logout`,
+  `reset-login` CLI. `UI_PASSWORD` (basic auth) still wins when set. POSTs need a same-origin `Origin`/`Referer`.
 - Settings: `Config(saved)` reads the environment, then values saved on the settings page (`settings`
   table) win.
-- `main`: `daemon` (scheduler + web), `once`, `status`.
-- SQLite `twinarr.db` in `DATA_DIR`: `searches`, `twins`, `settings`, `runs`.
+- `main`: `daemon` (scheduler + web), `once`, `status`, `reset-login`.
+- SQLite `twinarr.db` in `DATA_DIR`: `searches`, `twins`, `settings`, `runs`, `login`.
 
 ## Stack
 
@@ -91,7 +93,8 @@ or change one: update both, give it a safe default, and add a CHANGELOG line.
 
 - Never hardcode credentials or private values (real IPs, host names, domains, keys, names, tracker
   names). Use placeholders like `tracker-a.example` / `192.0.2.10` in code, tests and docs.
-- The web page has no login unless `UI_PASSWORD` is set; it is meant for a home network. Keep the
+- Every page except `/health` needs the login. Never store or log the password (only the PBKDF2 hash),
+  keep the first-login insert atomic (one-row table), keep the Host check on `/setup`, keep the
   same-origin check on every POST, and never show API keys or tracker passkeys on a page.
 - Outbound access needed: qBittorrent, the Torznab URLs, Prowlarr (optional).
 

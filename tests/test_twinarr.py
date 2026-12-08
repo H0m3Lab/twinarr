@@ -591,8 +591,24 @@ class WebUI(unittest.TestCase):
         self.assertEqual((cfg.run_at, cfg.mode, cfg.sources), ("04:45", "inject", ["one.example", "two.example"]))
         self.assertIn("Not saved", self.req("/settings", {"run_at": "99:00", "mode": "report"})[1])
 
+    def test_non_ascii_ui_password(self):
+        import base64
+        import http.client
+        os.environ["UI_PASSWORD"] = "pässwörd"
+        try:
+            for pw, want in (("pässwörd", 200), ("wrong", 401)):
+                c = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=10)
+                c.request("GET", "/settings", headers={
+                    "Authorization": "Basic " + base64.b64encode(("x:" + pw).encode()).decode()})
+                r = c.getresponse()
+                r.read()
+                c.close()
+                self.assertEqual(r.status, want)
+        finally:
+            os.environ["UI_PASSWORD"] = "pw"
+
     def test_no_password_refuses_unknown_host_names(self):
-        """Without UI_PASSWORD only IPs, localhost and ALLOWED_HOSTS work (DNS rebinding)."""
+        """Without UI_PASSWORD and before the first login only IPs, localhost and ALLOWED_HOSTS work."""
         import http.client
         old = os.environ.get("ALLOWED_HOSTS")
         os.environ.update({"UI_PASSWORD": "", "ALLOWED_HOSTS": "twinarr.lan"})
@@ -604,16 +620,186 @@ class WebUI(unittest.TestCase):
                 r.read()
                 c.close()
                 return r.status
+            # no login yet: known names are sent to "create admin login", unknown names are refused
             self.assertEqual(get("rebind.attacker.example:8383"), 403)
-            self.assertEqual(get("127.0.0.1:8383"), 200)
-            self.assertEqual(get("localhost"), 200)
-            self.assertEqual(get("TwinArr.lan:8383"), 200)
+            self.assertEqual(get("127.0.0.1:8383"), 303)
+            self.assertEqual(get("localhost"), 303)
+            self.assertEqual(get("TwinArr.lan:8383"), 303)
         finally:
             if old is None:
                 os.environ.pop("ALLOWED_HOSTS", None)
             else:
                 os.environ["ALLOWED_HOSTS"] = old
             os.environ["UI_PASSWORD"] = "pw"
+
+
+class WebLogin(unittest.TestCase):
+    """0.5.0: no UI_PASSWORD -> the first visitor creates the admin login, then a sign-in page."""
+
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+        import threading
+        cls.tmp = tempfile.mkdtemp()
+        cls.old = dict(os.environ)
+        os.environ.update({"SOURCE_TRACKERS": "", "TARGETS": "", "QBIT_URL": "http://127.0.0.1:9",
+                           "UI_PASSWORD": "", "ALLOWED_HOSTS": ""})
+        os.environ.pop("PROWLARR_URL", None)
+        cls.old_db = t.DB_PATH
+        t.DB_PATH = os.path.join(cls.tmp, "twinarr.db")
+        t.db_conn().close()
+        cls.srv = t.ThreadingHTTPServer(("127.0.0.1", 0), t.Web)
+        cls.port = cls.srv.server_address[1]
+        cls.origin = f"http://127.0.0.1:{cls.port}"
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        t.DB_PATH = cls.old_db
+        os.environ.clear()
+        os.environ.update(cls.old)
+
+    def setUp(self):
+        c = t.db_conn()
+        t.reset_login(c)
+        c.close()
+        t.FAILS.clear()
+
+    def call(self, method, path, form=None, cookie=None, origin=True, host=None):
+        import http.client
+        import urllib.parse
+        h = {"Host": host or f"127.0.0.1:{self.port}"}
+        if origin:
+            h["Origin"] = self.origin
+        if cookie:
+            h["Cookie"] = f"{t.COOKIE}={cookie}"
+        body = None
+        if form is not None:
+            body = urllib.parse.urlencode(form)
+            h["Content-Type"] = "application/x-www-form-urlencoded"
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        c.request(method, path, body=body, headers=h)
+        r = c.getresponse()
+        text = r.read().decode()
+        c.close()
+        return r.status, r.getheader("Location"), r.getheader("Set-Cookie") or "", text
+
+    def setup(self, user="owner", pw="correct horse battery", pw2=None, **kw):
+        return self.call("POST", "/setup", {"user": user, "pw": pw, "pw2": pw if pw2 is None else pw2}, **kw)
+
+    @staticmethod
+    def cookie_value(set_cookie):
+        return set_cookie.split(";", 1)[0].split("=", 1)[1]
+
+    def test_first_start_sends_everyone_to_setup(self):
+        self.assertEqual(self.call("GET", "/")[:2], (303, "/setup"))
+        self.assertEqual(self.call("POST", "/run")[:2], (303, "/setup"))
+        self.assertEqual(self.call("GET", "/health")[0], 200)
+        code, _, _, body = self.call("GET", "/setup")
+        self.assertEqual(code, 200)
+        self.assertIn("first person", body)
+        self.assertEqual(self.call("GET", "/login")[:2], (303, "/setup"))
+
+    def test_setup_checks_input_and_origin(self):
+        self.assertEqual(self.setup(origin=False)[0], 403)
+        self.assertIn("at least 12", self.setup(pw="short")[3])
+        self.assertIn("different", self.setup(pw2="something else entirely")[3])
+        self.assertIn("User name", self.setup(user="bad name<x>")[3])
+        self.assertIsNone(t.get_login())
+
+    def test_rebinding_page_cannot_claim_the_login(self):
+        self.assertEqual(self.setup(host="rebind.attacker.example")[0], 403)
+        self.assertEqual(self.call("GET", "/setup", host="rebind.attacker.example")[0], 403)
+        self.assertIsNone(t.get_login())
+
+    def test_first_person_wins_and_gets_signed_in(self):
+        code, where, set_cookie, _ = self.setup()
+        self.assertEqual((code, where), (303, "/"))
+        self.assertIn("HttpOnly", set_cookie)
+        self.assertIn("SameSite=Strict", set_cookie)
+        self.assertEqual(self.call("GET", "/", cookie=self.cookie_value(set_cookie))[0], 200)
+        # a second person cannot replace it
+        self.assertEqual(self.setup(user="intruder", pw="another password!!")[:2], (303, "/login"))
+        self.assertEqual(self.call("GET", "/setup")[:2], (303, "/login"))
+        self.assertEqual(t.get_login()[0], "owner")
+        self.assertFalse(t.create_login("intruder", "another password!!"))
+
+    def test_password_is_stored_hashed(self):
+        self.setup()
+        stored = t.get_login()[1]
+        self.assertNotIn("correct horse battery", stored)
+        self.assertTrue(stored.startswith("pbkdf2_sha256$600000$"))
+        self.assertTrue(t.check_pw("correct horse battery", stored))
+        self.assertFalse(t.check_pw("correct horse batterx", stored))
+
+    def test_sign_in_page_and_cookies(self):
+        self.setup()
+        self.assertEqual(self.call("GET", "/")[:2], (303, "/login"))
+        self.assertEqual(self.call("GET", "/", cookie="forged")[:2], (303, "/login"))
+        login = t.get_login()
+        self.assertEqual(self.call("GET", "/", cookie=t.make_session("owner", login[2], days=-1))[0], 303)
+        self.assertEqual(self.call("GET", "/", cookie=t.make_session("owner", "00" * 32))[0], 303)
+        self.assertEqual(self.call("GET", "/settings", cookie=t.make_session("owner", login[2]))[0], 200)
+        self.assertIn("Wrong", self.call("POST", "/login", {"user": "owner", "pw": "nope nope nope"})[3])
+        self.assertIn("Wrong", self.call("POST", "/login", {"user": "other", "pw": "correct horse battery"})[3])
+        self.assertEqual(self.call("POST", "/login", {"user": "owner", "pw": "correct horse battery"},
+                                   origin=False)[0], 403)
+        code, where, set_cookie, _ = self.call("POST", "/login", {"user": "owner", "pw": "correct horse battery"})
+        self.assertEqual((code, where), (303, "/"))
+        self.assertEqual(self.call("GET", "/", cookie=self.cookie_value(set_cookie))[0], 200)
+        code, where, set_cookie, _ = self.call("POST", "/logout")
+        self.assertEqual((code, where), (303, "/login"))
+        self.assertIn("Max-Age=0", set_cookie)
+
+    def test_reset_login_drops_old_cookies(self):
+        _, _, set_cookie, _ = self.setup()
+        c = t.db_conn()
+        t.reset_login(c)
+        c.close()
+        self.setup(user="owner", pw="a brand new password")
+        self.assertEqual(self.call("GET", "/", cookie=self.cookie_value(set_cookie))[0], 303)
+
+    def test_sign_out_ends_copied_sessions(self):
+        _, _, set_cookie, _ = self.setup()
+        mine = self.cookie_value(set_cookie)
+        copied = t.make_session("owner", t.get_login()[2])
+        self.call("POST", "/logout", cookie="forged")  # not signed in: changes nothing
+        self.assertEqual(self.call("GET", "/", cookie=copied)[0], 200)
+        self.call("POST", "/logout", cookie=mine)
+        self.assertEqual(self.call("GET", "/", cookie=copied)[0], 303)
+
+    def test_secure_cookie_behind_https_proxy(self):
+        import http.client
+        import urllib.parse
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        c.request("POST", "/setup", body=urllib.parse.urlencode(
+            {"user": "owner", "pw": "correct horse battery", "pw2": "correct horse battery"}),
+            headers={"Host": f"127.0.0.1:{self.port}", "Origin": self.origin, "X-Forwarded-Proto": "https",
+                     "Content-Type": "application/x-www-form-urlencoded"})
+        r = c.getresponse()
+        r.read()
+        c.close()
+        self.assertIn("; Secure", r.getheader("Set-Cookie"))
+        self.assertNotIn("Secure", self.call("POST", "/login", {"user": "owner", "pw": "correct horse battery"})[2])
+
+    def test_bad_content_length_does_not_hang(self):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.putrequest("POST", "/login", skip_host=True)
+        c.putheader("Host", f"127.0.0.1:{self.port}")
+        c.putheader("Origin", self.origin)
+        c.putheader("Content-Length", "-1")
+        c.endheaders()
+        self.assertEqual(c.getresponse().status, 303)  # no login yet -> /setup, answered at once
+        c.close()
+
+    def test_too_many_failed_sign_ins(self):
+        self.setup()
+        t.FAILS["127.0.0.1"] = (t.MAX_FAILS, __import__("time").time())
+        code, _, _, body = self.call("POST", "/login", {"user": "owner", "pw": "correct horse battery"})
+        self.assertEqual(code, 429)
+        self.assertIn("Too many", body)
 
 
 if __name__ == "__main__":

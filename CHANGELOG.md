@@ -6,6 +6,30 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
+### Added
+- **Built-in login.** Without `UI_PASSWORD`, the web page no longer runs open: on first start it asks you to create
+  the admin login (user name + password of 12+ characters) and the first person to do so sets it. Everyone after
+  that signs in. The password is stored only as a PBKDF2-SHA256 hash in `twinarr.db`; a signed cookie (HttpOnly,
+  SameSite=Strict, Secure behind an https proxy) keeps you signed in for 30 days; **Sign out** in the menu signs out
+  every browser. 10 sign-in attempts from one address without success lock it out for 15 minutes.
+  `twinarr.py reset-login` removes the login (forgotten password).
+- `/health` stays open for uptime monitors.
+
+### Fixed
+- The web server now drops a client that stops sending mid-request after 30 seconds, and a negative
+  `Content-Length` no longer makes it wait for the connection to close.
+- A `UI_PASSWORD` with non-ASCII characters made every request fail; it now works.
+
+### Changed
+- `UI_PASSWORD` still works as before (browser login box) and, when set, replaces the built-in login.
+- `ALLOWED_HOSTS` now applies to the "create admin login" page, before the login exists.
+
+### Upgrade
+- After updating, open the page at once and create the login: until then, anyone on your network who opens
+  it first could.
+
 ## [0.4.2] - 2026-12-08
 
 ### Security
@@ -94,7 +118,8 @@ All notable changes to this project are documented here. The format follows
   Torznab target indexers, strict file-by-file matching, report and inject modes, data check before
   seeding (mismatches stay stopped), SQLite search history, `status` command.
 
-[Unreleased]: https://github.com/H0m3Lab/twinarr/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/H0m3Lab/twinarr/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/H0m3Lab/twinarr/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/H0m3Lab/twinarr/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/H0m3Lab/twinarr/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/H0m3Lab/twinarr/compare/v0.3.4...v0.4.0
