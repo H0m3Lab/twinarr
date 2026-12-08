@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-08
+
+### Security
+- `VERIFY=spot` hashed sample pieces at positions that depend only on the piece count, so a hostile uploader could
+  publish a twin that is correct only there. It was then added with `skip_checking`, and a later recheck would pull
+  the uploader's data into the files your other torrent seeds. The pieces between the first and last are now a fresh
+  random draw every time (test: a twin right only at the old positions now fails).
+- A file path in a twin's `.torrent` that leaves the save folder (`/x`, `..`, empty parts) made the spot check read a
+  file outside it. Such a twin now counts as "not the same data". Both found by Codebrief's weekly AI audit.
+
 ## [0.4.1] - 2026-12-08
 
 ### Security
@@ -84,7 +94,8 @@ All notable changes to this project are documented here. The format follows
   Torznab target indexers, strict file-by-file matching, report and inject modes, data check before
   seeding (mismatches stay stopped), SQLite search history, `status` command.
 
-[Unreleased]: https://github.com/H0m3Lab/twinarr/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/H0m3Lab/twinarr/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/H0m3Lab/twinarr/compare/v0.3.2...v0.4.2
 [0.3.2]: https://github.com/H0m3Lab/twinarr/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/H0m3Lab/twinarr/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/H0m3Lab/twinarr/compare/v0.2.0...v0.3.0

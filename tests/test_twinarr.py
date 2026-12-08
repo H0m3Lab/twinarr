@@ -390,6 +390,23 @@ class SpotCheck(unittest.TestCase):
         self.assertEqual(t.spot_pieces(3, 8), [0, 1, 2])
         got = t.spot_pieces(1000, 8)
         self.assertEqual((len(got), got[0], got[-1]), (8, 0, 999))
+        self.assertNotEqual(got, t.spot_pieces(1000, 8))   # a fresh draw each time (equal twice: ~1 in 10^15)
+
+    def test_twin_right_only_at_the_old_fixed_samples_fails(self):
+        """Audit 2026-12-08: the samples used to depend only on the piece count, so an uploader could make a twin
+        whose every other piece is wrong. Now the in-between samples are random."""
+        info = self.meta[b"info"]
+        n = len(info[b"pieces"]) // 20
+        old = {round(i * (n - 1) / 7) for i in range(8)}
+        info[b"pieces"] = b"".join(info[b"pieces"][i * 20:(i + 1) * 20] if i in old else b"\x00" * 20 for i in range(n))
+        self.assertIs(t.spot_check(self.meta, self.tmp.name), False)
+
+    def test_paths_leaving_the_save_folder_fail(self):
+        for bad in ("/etc", "..", "a/../../b", "a//b", "."):
+            self.assertFalse(t.safe_rel(bad), bad)
+        self.assertTrue(t.safe_rel("Movie.2026.1080p-GRP/Subs/en.srt"))
+        self.meta[b"info"][b"files"][0][b"path"] = [b"..", b"..", b"Movie.mkv"]
+        self.assertIs(t.spot_check(self.meta, self.tmp.name), False)
 
 
 class SpotInject(unittest.TestCase):

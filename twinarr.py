@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import sys
 import threading
@@ -32,7 +33,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 USER_AGENT = f"Twinarr/{VERSION}"
 SEEDING_STATES = {"uploading", "stalledUP", "forcedUP", "queuedUP"}
 CHECKING_STATES = {"checkingUP", "checkingDL", "checkingResumeData", "moving", "allocating", "metaDL"}
@@ -222,7 +223,7 @@ def infohash(info_bytes):
 
 # --------------------------------------------------------------------------- spot check
 
-SPOT_PIECES = 8  # sample pieces read per twin: first, last and evenly spread in between
+SPOT_PIECES = 8  # sample pieces read per twin: first, last and random ones in between (new draw every time)
 RECHECK_GRACE = 900  # seconds a just-requested recheck may sit queued before 0% counts as a result
 
 
@@ -243,9 +244,18 @@ def piece_plan(meta):
 
 
 def spot_pieces(n, count=SPOT_PIECES):
+    """Which pieces to hash: first, last and a fresh random draw in between. Random on purpose: fixed sample
+    positions let a hostile uploader make a twin that is right only where Twinarr looks (it is then added
+    unchecked, and a later recheck would pull the uploader's data into the shared files)."""
     if n <= count:
         return list(range(n))
-    return sorted({round(i * (n - 1) / (count - 1)) for i in range(count)})
+    return sorted({0, n - 1} | set(secrets.SystemRandom().sample(range(1, n - 1), count - 2)))
+
+
+def safe_rel(rel):
+    """A file path from a .torrent is used only if it stays inside the save folder (no /x, no .., no empty part)."""
+    parts = rel.split("/")
+    return not rel.startswith("/") and all(p not in ("", ".", "..") for p in parts) and "\\" not in rel
 
 
 def read_piece(base, files, plen, idx):
@@ -279,6 +289,8 @@ def spot_check(meta, save_path, path_map=(), count=SPOT_PIECES):
     base = map_path(save_path.rstrip("/"), path_map)
     try:
         plen, hashes, files = piece_plan(meta)
+        if any(rel is not None and not safe_rel(rel) for rel, _ in files):
+            return False                                   # a path that leaves the save folder: never the same data
         for rel, length in files:
             if rel is not None and os.path.getsize(os.path.join(base, rel)) != length:
                 return None
