@@ -791,8 +791,27 @@ class WebLogin(unittest.TestCase):
         c.putheader("Origin", self.origin)
         c.putheader("Content-Length", "-1")
         c.endheaders()
-        self.assertEqual(c.getresponse().status, 303)  # no login yet -> /setup, answered at once
+        self.assertEqual(c.getresponse().status, 413)  # refused at once, no waiting for a body
         c.close()
+
+    def test_oversized_form_refused(self):
+        _, _, set_cookie, _ = self.setup()
+        before = t.current_config().run_at
+        code = self.call("POST", "/settings", {"run_at": "04:45", "mode": "report", "pad": "x" * 70000},
+                         cookie=self.cookie_value(set_cookie))[0]
+        self.assertEqual(code, 413)
+        self.assertEqual(t.current_config().run_at, before)
+
+    def test_attempt_limit_is_atomic(self):
+        import threading
+        t.FAILS["127.0.0.1"] = (t.MAX_FAILS - 1, __import__("time").time())
+        got = []
+        threads = [threading.Thread(target=lambda: got.append(t.take_attempt("127.0.0.1"))) for _ in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(got.count(True), 1)
 
     def test_too_many_failed_sign_ins(self):
         self.setup()

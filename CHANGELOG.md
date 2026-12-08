@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-08
+
+### Fixed
+- Two sign-in attempts at the same moment could both pass the attempt limit; check and count are now one step.
+- A form bigger than 64 KB was cut off and saved cut off (and the rest stayed on the connection); it is now
+  refused with 413. Both found by a Codex review of the same login code in Leanarr.
+
 ## [0.5.0] - 2026-12-08
 
 ### Added
@@ -118,7 +125,8 @@ All notable changes to this project are documented here. The format follows
   Torznab target indexers, strict file-by-file matching, report and inject modes, data check before
   seeding (mismatches stay stopped), SQLite search history, `status` command.
 
-[Unreleased]: https://github.com/H0m3Lab/twinarr/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/H0m3Lab/twinarr/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/H0m3Lab/twinarr/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/H0m3Lab/twinarr/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/H0m3Lab/twinarr/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/H0m3Lab/twinarr/compare/v0.4.0...v0.4.1

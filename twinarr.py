@@ -34,7 +34,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 USER_AGENT = f"Twinarr/{VERSION}"
 SEEDING_STATES = {"uploading", "stalledUP", "forcedUP", "queuedUP"}
 CHECKING_STATES = {"checkingUP", "checkingDL", "checkingResumeData", "moving", "allocating", "metaDL"}
@@ -1211,23 +1211,17 @@ def session_ok(value, login):
         return False
 
 
-def too_many_fails(addr):
-    with FAILS_LOCK:
-        n, first = FAILS.get(addr, (0, 0))
-        if time.time() - first > FAIL_WINDOW:
-            FAILS.pop(addr, None)
-            return False
-        return n >= MAX_FAILS
-
-
-def note_attempt(addr):
-    """Count a sign-in attempt before the password check, so parallel attempts cannot pass the limit
-    (a successful sign-in clears the count)."""
+def take_attempt(addr):
+    """Check and count a sign-in attempt in one step (before the slow password check), so parallel
+    attempts cannot pass the limit together. False = over the limit. A successful sign-in clears the count."""
     with FAILS_LOCK:
         n, first = FAILS.get(addr, (0, 0))
         if time.time() - first > FAIL_WINDOW:
             n, first = 0, time.time()
+        if n >= MAX_FAILS:
+            return False
         FAILS[addr] = (n + 1, first)
+        return True
 
 
 def setup_page(msg=""):
@@ -1305,10 +1299,16 @@ class Web(BaseHTTPRequestHandler):
         return f"{COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}"
 
     def read_form(self):
+        """The posted form, or None after answering 413 when the size is missing-negative-huge (a cut-off form
+        would save cut-off values, and the unread rest would stay on the connection)."""
         try:
-            n = max(0, min(int(self.headers.get("Content-Length") or 0), 64 * 1024))
+            n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
-            n = 0
+            n = -1
+        if not 0 <= n <= 64 * 1024:
+            self.close_connection = True
+            self.send(413, "form too large or bad Content-Length", "text/plain", {"Connection": "close"})
+            return None
         return urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True)
 
     def authed(self):
@@ -1377,6 +1377,8 @@ class Web(BaseHTTPRequestHandler):
         if not self.same_origin():
             return self.send(403, "cross-site request refused", "text/plain")
         form = self.read_form()
+        if form is None:
+            return
         if self.path == "/settings":
             return self.send(200, settings_page(save_settings(form)))
         if self.path == "/run":
@@ -1394,6 +1396,8 @@ class Web(BaseHTTPRequestHandler):
         if not self.same_origin():
             return self.send(403, "cross-site request refused", "text/plain")
         form = self.read_form()
+        if form is None:
+            return
         field = lambda k: (form.get(k) or [""])[0]  # noqa: E731
         if self.path == "/logout":
             if session_ok(self.cookie(), get_login()):  # only a signed-in browser may sign everyone out
@@ -1421,9 +1425,8 @@ class Web(BaseHTTPRequestHandler):
         if not login:
             return self.redirect("/setup")
         addr = self.client_address[0]
-        if too_many_fails(addr):
+        if not take_attempt(addr):
             return self.send(429, login_page("Too many failed sign-ins. Wait 15 minutes."))
-        note_attempt(addr)
         user, pw = field("user").strip(), field("pw")
         if hmac.compare_digest(user.encode(), login[0].encode()) & check_pw(pw, login[1]):
             with FAILS_LOCK:
