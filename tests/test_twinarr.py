@@ -530,6 +530,17 @@ class SavedSettings(unittest.TestCase):
         self.assertEqual(cfg.targets, [("Seven", "http://prowlarr.example:9696/7/api")])
         self.assertEqual((cfg.run_at, cfg.mode, cfg.apikey), ("05:15", "inject", "k"))
 
+    def test_prowlarr_key_stays_on_prowlarr(self):
+        os.environ["TARGETS"] = "p|http://prowlarr.example:9696/3/api, other|https://idx.example/api"
+        os.environ.pop("TORZNAB_APIKEY", None)
+        cfg = t.Config({})
+        self.assertEqual(cfg.key_for("http://prowlarr.example:9696/3/api"), "k")
+        self.assertEqual(cfg.key_for("https://idx.example/api"), "")
+        self.assertEqual(cfg.key_for("http://prowlarr.example.evil.test:9696/3/api"), "")
+        self.assertEqual(cfg.key_for("http://prowlarr.example:9697/3/api"), "")
+        os.environ["TORZNAB_APIKEY"] = "own"
+        self.assertEqual(t.Config({}).key_for("https://idx.example/api"), "own")
+
     def test_problems(self):
         cfg = t.Config({"sources": "", "targets": "[]"})
         self.assertEqual(len(cfg.problems()), 2)
@@ -590,6 +601,28 @@ class WebUI(unittest.TestCase):
         code, body = self.req("/settings")
         self.assertEqual(code, 200)
         self.assertIn("Could not read qBittorrent", body)
+
+    def test_basic_auth_attempt_limit(self):
+        import base64
+        import urllib.error
+        import urllib.request
+        def get(pw):
+            h = {"Authorization": "Basic " + base64.b64encode(f"x:{pw}".encode()).decode()}
+            try:
+                with urllib.request.urlopen(urllib.request.Request(self.base + "/", headers=h)) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+        t.FAILS.clear()
+        try:
+            for _ in range(10):
+                self.assertEqual(get("pw"), 200, "right password is never counted")
+            codes = [get("wrong") for _ in range(t.MAX_FAILS + 2)]
+            self.assertEqual(codes[:t.MAX_FAILS], [401] * t.MAX_FAILS)
+            self.assertEqual(codes[-1], 429)
+            self.assertEqual(get("pw"), 429, "locked out for the window even with the right password")
+        finally:
+            t.FAILS.clear()
 
     def test_settings_post(self):
         self.assertEqual(self.req("/settings", {"run_at": "04:45", "mode": "report"}, origin=False)[0], 403)
@@ -913,7 +946,7 @@ class DownloadHosts(unittest.TestCase):
         from types import SimpleNamespace
         cfg = SimpleNamespace(sources=["source.example"], targets=[("idx", f"http://127.0.0.1:{self.port}/1/api")],
                               delay=0, mode="report", tag="twinarr", apikey="",
-                              download_hosts=list(download_hosts))
+                              download_hosts=list(download_hosts), key_for=lambda url: "")
         old = t.torznab_search
         t.torznab_search = lambda url, key, q: [{"title": "x", "size": 1000, "link": u} for u in links]
         self.hits.clear()

@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-09
+
+### Security
+- The Prowlarr API key (an admin key) was sent to every indexer in `TARGETS` when `TORZNAB_APIKEY` was empty,
+  including indexers on other hosts. It now goes only to URLs on `PROWLARR_URL`'s own host and port.
+- The older `UI_PASSWORD` (basic auth) login had no attempt limit. Wrong passwords now count toward the same
+  limit as the sign-in page (then 429 for 15 minutes); the right password is never counted.
+
 ## [0.5.3] - 2026-12-09
 
 ### Security

@@ -34,7 +34,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.5.3"
+VERSION = "0.5.4"
 USER_AGENT = f"Twinarr/{VERSION}"
 SEEDING_STATES = {"uploading", "stalledUP", "forcedUP", "queuedUP"}
 CHECKING_STATES = {"checkingUP", "checkingDL", "checkingResumeData", "moving", "allocating", "metaDL"}
@@ -142,8 +142,6 @@ class Config:
             self.apikey = self.prowlarr_key  # guard:allow (attribute, no value)
         else:
             self.targets = parse_targets(env("TARGETS"))
-            if not self.apikey and self.prowlarr_url and self.prowlarr_key:
-                self.apikey = self.prowlarr_key  # guard:allow (attribute, no value)
         self.run_at = saved.get("run_at") or env("RUN_AT", "03:30")
         if not valid_time(self.run_at):
             raise ValueError("RUN_AT must be HH:MM")
@@ -172,6 +170,21 @@ class Config:
         # reverse proxies whose X-Forwarded-Proto is believed (IPs or networks); default none, so no
         # client can make Twinarr think it was opened over https
         self.trusted_proxies = parse_networks(env("TRUSTED_PROXIES"))
+
+    def key_for(self, url):
+        """API key for one Torznab URL. TORZNAB_APIKEY is the user's own choice for every target. The Prowlarr
+        admin key goes only to URLs on PROWLARR_URL's own scheme + host + port, never to another indexer
+        listed in TARGETS (2026-12-09 Claude audit). Proven: tests Config.test_prowlarr_key_stays_on_prowlarr."""
+        if self.apikey:
+            return self.apikey
+        if not (self.prowlarr_url and self.prowlarr_key):
+            return ""
+        try:
+            a, b = urllib.parse.urlsplit(url), urllib.parse.urlsplit(self.prowlarr_url)
+            same = (a.scheme.lower(), a.hostname, a.port) == (b.scheme.lower(), b.hostname, b.port)
+        except ValueError:
+            return ""
+        return self.prowlarr_key if same else ""
 
     def problems(self):
         out = []
@@ -753,7 +766,7 @@ def run_once(cfg, qb, db):
             first = False
             searches += 1
             try:
-                results = torznab_search(url, cfg.apikey, query)
+                results = torznab_search(url, cfg.key_for(url), query)
             except Exception as e:
                 log.warning("[%s] search failed for %s: %s", target, query, redact(str(e)))
                 continue
@@ -1448,15 +1461,25 @@ class Web(BaseHTTPRequestHandler):
                 return True
             self.redirect("/login")
             return False
-        # UI_PASSWORD set (older setups): browser basic auth, any user name
+        # UI_PASSWORD set (older setups): browser basic auth, any user name. The browser sends the header with
+        # every request, so only wrong passwords are counted, with the same limit as /login (2026-12-09 Claude
+        # audit). Proven: tests WebUI.test_basic_auth_attempt_limit.
         got = self.headers.get("Authorization", "")
         if got.startswith("Basic "):
+            addr = self.client_address[0]
+            with FAILS_LOCK:
+                n, first = FAILS.get(addr, (0, 0))
+                if n >= MAX_FAILS and time.time() - first <= FAIL_WINDOW:
+                    self.send(429, "Too many failed sign-ins. Wait 15 minutes.", "text/plain")
+                    return False
             try:
                 user_pw = base64.b64decode(got[6:]).decode("utf-8", "replace")
                 if hmac.compare_digest(user_pw.split(":", 1)[-1].encode(), pw.encode()):
                     return True
             except ValueError:
                 pass
+            take_attempt(addr)
+            log.warning("web sign-in failed from %s", addr)
         self.send(401, "login required", "text/plain", {"WWW-Authenticate": 'Basic realm="Twinarr"'})
         return False
 
