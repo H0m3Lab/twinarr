@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-09
+
+### Security
+- A search result's download link could point anywhere (any host, `file://`), and redirects were followed to any
+  host, so a hostile or broken indexer could make Twinarr open URLs on your local network (SSRF). Downloads now
+  need http/https on the host of the indexer that was searched, and every redirect is checked the same way.
+  New setting `DOWNLOAD_HOSTS` (default empty) allows more hosts, e.g. for Prowlarr's per-indexer "Redirect" option.
+- `SOURCE_TRACKERS` matched any part of a host name, so `source.example` also matched `notsource.example` and
+  `source.example.attacker.test`. It now matches the whole host name or its subdomains.
+- The sign-in cookie's `Secure` flag believed `X-Forwarded-Proto` from any client, and the cross-site check
+  compared only host and port, not the scheme. `X-Forwarded-Proto` is now believed only from the new
+  `TRUSTED_PROXIES` setting (default none), and the cross-site check compares scheme + host + port.
+  All three found by a Codex review; each proven with a failing test first.
+
+### Upgrade
+- **Behind an https reverse proxy:** set `TRUSTED_PROXIES` to the proxy's address before updating, otherwise
+  every form post (sign-in included) is refused as cross-site. The container log names the address to add.
+- `SOURCE_TRACKERS` entries that are a piece of a host name (`tracker` for `tracker.example.org`) no longer
+  match; use the host name or its parent domain. Trackers picked on the settings page are already full names.
+
 ## [0.5.1] - 2026-12-08
 
 ### Fixed
@@ -125,7 +145,8 @@ All notable changes to this project are documented here. The format follows
   Torznab target indexers, strict file-by-file matching, report and inject modes, data check before
   seeding (mismatches stay stopped), SQLite search history, `status` command.
 
-[Unreleased]: https://github.com/H0m3Lab/twinarr/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/H0m3Lab/twinarr/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/H0m3Lab/twinarr/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/H0m3Lab/twinarr/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/H0m3Lab/twinarr/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/H0m3Lab/twinarr/compare/v0.4.1...v0.4.2

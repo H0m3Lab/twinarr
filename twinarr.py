@@ -34,7 +34,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 USER_AGENT = f"Twinarr/{VERSION}"
 SEEDING_STATES = {"uploading", "stalledUP", "forcedUP", "queuedUP"}
 CHECKING_STATES = {"checkingUP", "checkingDL", "checkingResumeData", "moving", "allocating", "metaDL"}
@@ -89,6 +89,31 @@ def map_path(path, path_map):
     return path
 
 
+def parse_networks(raw):
+    """TRUSTED_PROXIES = "192.0.2.10, 198.51.100.0/24" -> [ip_network]. Bad entries are skipped with a warning."""
+    out = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            out.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            log.warning("TRUSTED_PROXIES: %r is not an IP address or network, ignored", part)
+    return out
+
+
+def peer_trusted(addr, networks):
+    """True when the connecting address is in TRUSTED_PROXIES (IPv4-mapped IPv6 counts as IPv4).
+    Proven: tests WebLogin.test_trusted_proxies_setting."""
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return any(ip in n for n in networks)
+
+
 def valid_time(s):
     m = re.fullmatch(r"(\d{1,2}):(\d{2})", s or "")
     return bool(m) and int(m.group(1)) < 24 and int(m.group(2)) < 60
@@ -141,6 +166,12 @@ class Config:
         self.ui_password = env("UI_PASSWORD")
         # without a UI password: extra host names the page may be opened under (IPs and localhost always work)
         self.allowed_hosts = [h.strip().lower() for h in env("ALLOWED_HOSTS", "").split(",") if h.strip()]
+        # .torrent downloads come only from the host of the indexer that was searched; these extra host
+        # names (and their subdomains) are allowed too, for indexers whose links point elsewhere
+        self.download_hosts = [h.strip().lower() for h in env("DOWNLOAD_HOSTS", "").split(",") if h.strip()]
+        # reverse proxies whose X-Forwarded-Proto is believed (IPs or networks); default none, so no
+        # client can make Twinarr think it was opened over https
+        self.trusted_proxies = parse_networks(env("TRUSTED_PROXIES"))
 
     def problems(self):
         out = []
@@ -331,14 +362,43 @@ def search_query(name):
     return " ".join(s.split()[:6])
 
 
+def is_ip(s):
+    try:
+        ipaddress.ip_address(s)
+        return True
+    except ValueError:
+        return False
+
+
+def host_in(host, names):
+    """True when ``host`` is one of ``names`` or a subdomain of one (tracker.example.org is in example.org).
+    Whole labels only: notexample.org and example.org.attacker.test are NOT in example.org, and IP
+    addresses match only exactly. Proven: tests Matching.test_tracker_matches_whole_host_names and
+    DownloadHosts.test_rule."""
+    host = (host or "").lower()
+    if not host:
+        return False
+    for n in names:
+        n = (n or "").strip().lower()
+        if not n:
+            continue
+        if host == n:
+            return True
+        if not is_ip(host) and not is_ip(n) and host.endswith("." + n):
+            return True
+    return False
+
+
 def tracker_matches(tracker_urls, sources):
+    """True when one of the announce URLs is on a source tracker. Only the host name is compared
+    (never the path or passkey), as a whole name or parent domain (see host_in)."""
     hosts = []
     for u in tracker_urls:
         try:
             hosts.append((urllib.parse.urlsplit(u).hostname or "").lower())
         except ValueError:
             continue
-    return any(s in h for h in hosts for s in sources)
+    return any(host_in(h, sources) for h in hosts)
 
 
 def size_close(a, b, tolerance=0.01):
@@ -353,19 +413,59 @@ def http_get(url, timeout=60, max_bytes=20 * 1024 * 1024):
         return r.read(max_bytes + 1)[:max_bytes + 1]
 
 
+# --- .torrent downloads: where a link from a Torznab answer may point ---
+# The download link comes from the indexer's answer, i.e. from outside. Without this check a hostile or
+# broken indexer could make Twinarr open any URL (file://, the router, other containers: SSRF).
+# Prowlarr and Jackett hand out links on their own host (http://prowlarr:9696/<id>/download?...), so the
+# rule is: http/https only, and the host must be the searched indexer's host or a DOWNLOAD_HOSTS entry.
+# Every redirect is checked by the same rule. Proven: tests DownloadHosts.
+
 class MagnetRedirect(Exception):
     pass
 
 
-class _NoMagnet(urllib.request.HTTPRedirectHandler):
+def download_allowed(url, index_url, extra_hosts=()):
+    """True when ``url`` is http(s) on the host of ``index_url`` or on a DOWNLOAD_HOSTS name."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ""
+        index_host = urllib.parse.urlsplit(index_url).hostname or ""
+    except ValueError:
+        return False
+    return parts.scheme.lower() in ("http", "https") and host_in(host, [index_host, *extra_hosts])
+
+
+def link_host(url):
+    """The host name of a link, for log lines (never the whole URL: it can carry a passkey)."""
+    try:
+        return urllib.parse.urlsplit(url).hostname or "?"
+    except ValueError:
+        return "?"
+
+
+class _CheckedRedirect(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to an allowed host; a magnet redirect means "no .torrent here"."""
+
+    def __init__(self, index_url, extra_hosts):
+        super().__init__()
+        self.index_url, self.extra_hosts = index_url, extra_hosts
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if newurl.startswith("magnet:"):
             raise MagnetRedirect(newurl)
+        if not download_allowed(newurl, self.index_url, self.extra_hosts):
+            raise ValueError(f"download redirected to host {link_host(newurl)!r}, which is not the indexer's "
+                             "host (add it to DOWNLOAD_HOSTS if it is right)")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def fetch_torrent(url, timeout=60):
-    opener = urllib.request.build_opener(_NoMagnet)
+def fetch_torrent(url, index_url, extra_hosts=(), timeout=60):
+    """Download a .torrent from a search result link. Refuses links and redirects that leave the
+    indexer's host (see the section comment above); raises ValueError for anything that is not a .torrent."""
+    if not download_allowed(url, index_url, extra_hosts):
+        raise ValueError(f"download link on host {link_host(url)!r}, which is not the indexer's host "
+                         "(add it to DOWNLOAD_HOSTS if it is right)")
+    opener = urllib.request.build_opener(_CheckedRedirect(index_url, extra_hosts))
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with opener.open(req, timeout=timeout) as r:
         data = r.read(20 * 1024 * 1024 + 1)
@@ -662,7 +762,7 @@ def run_once(cfg, qb, db):
                 if not size_close(total, res["size"]):
                     continue
                 try:
-                    data = fetch_torrent(res["link"])
+                    data = fetch_torrent(res["link"], url, cfg.download_hosts)
                     meta, info = bdecode(data)
                 except MagnetRedirect:
                     continue
@@ -1248,6 +1348,19 @@ def login_page(msg=""):
         "<button>Sign in</button></form></div>"), nav=False)
 
 
+CROSS_SITE = ("cross-site request refused (behind an https reverse proxy? add its address to "
+              "TRUSTED_PROXIES)")
+WARNED_PROXIES = set()
+
+
+def warn_untrusted_proxy(addr):
+    """Log once per address: an https proxy that is not in TRUSTED_PROXIES makes every form post fail."""
+    if addr not in WARNED_PROXIES:
+        WARNED_PROXIES.add(addr)
+        log.warning("web: %s says the page is https (X-Forwarded-Proto) but is not in TRUSTED_PROXIES; "
+                    "ignored. If it is your reverse proxy, add its address to TRUSTED_PROXIES", addr)
+
+
 class Web(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30  # a client that stops sending mid-request cannot hold a thread forever
@@ -1293,9 +1406,20 @@ class Web(BaseHTTPRequestHandler):
             return ""
         return jar[COOKIE].value if COOKIE in jar else ""
 
+    def scheme(self):
+        """How the browser reached the page. Twinarr itself speaks plain http; "https" only when the request
+        came from a TRUSTED_PROXIES address that says so in X-Forwarded-Proto. Any other client could send
+        that header, so it is ignored from them. Proven: tests WebLogin.test_forwarded_proto_ignored_from_unknown_peer."""
+        proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+        if proto in ("http", "https") and peer_trusted(self.client_address[0], current_config().trusted_proxies):
+            return proto
+        if proto == "https":
+            warn_untrusted_proxy(self.client_address[0])
+        return "http"
+
     def session_cookie(self, value, max_age):
-        # Secure when the page came through an https reverse proxy (the browser then never sends it over http)
-        secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
+        # Secure when the page came through a trusted https reverse proxy (the browser then never sends it over http)
+        secure = "; Secure" if self.scheme() == "https" else ""
         return f"{COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}"
 
     def read_form(self):
@@ -1337,10 +1461,16 @@ class Web(BaseHTTPRequestHandler):
         return False
 
     def same_origin(self):
-        """Refuse form posts that come from another site."""
-        host = self.headers.get("Host", "")
+        """Refuse form posts that come from another site: the Origin (or Referer) must be this page's own
+        scheme + host + port. The scheme counts too, so an http page on the same name cannot post to the
+        https one. Proven: tests WebLogin.test_setup_checks_input_and_origin, test_origin_scheme_must_match."""
+        host = self.headers.get("Host", "").lower()
         src = self.headers.get("Origin") or self.headers.get("Referer") or ""
-        return bool(src) and urllib.parse.urlsplit(src).netloc == host
+        try:
+            parts = urllib.parse.urlsplit(src)
+        except ValueError:
+            return False
+        return bool(src) and bool(host) and (parts.scheme.lower(), parts.netloc.lower()) == (self.scheme(), host)
 
     def do_GET(self):
         if self.path == "/health":
@@ -1375,7 +1505,7 @@ class Web(BaseHTTPRequestHandler):
         if not self.authed():
             return
         if not self.same_origin():
-            return self.send(403, "cross-site request refused", "text/plain")
+            return self.send(403, CROSS_SITE, "text/plain")
         form = self.read_form()
         if form is None:
             return
@@ -1394,7 +1524,7 @@ class Web(BaseHTTPRequestHandler):
         if cfg.ui_password:
             return self.redirect("/")
         if not self.same_origin():
-            return self.send(403, "cross-site request refused", "text/plain")
+            return self.send(403, CROSS_SITE, "text/plain")
         form = self.read_form()
         if form is None:
             return

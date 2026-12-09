@@ -81,9 +81,11 @@ Values saved on the settings page (run time, mode, main trackers, reseed-to site
 | `UI_PASSWORD` | empty | Older setups: if set, the browser's own login box asks for it (any user name) instead of the built-in login. Leave empty to use the built-in login (created on first start) |
 | `ALLOWED_HOSTS` | empty | Host names the "create admin login" page may be opened under before the login exists (IP addresses and `localhost` always work; other names are refused, so a DNS-rebinding web page cannot claim it) |
 | `MODE` | `report` | `report` = log matches only; `inject` = add them to qBittorrent |
-| `SOURCE_TRACKERS` | empty | Parts of announce host names, comma separated. Seeding torrents from these get searched |
+| `SOURCE_TRACKERS` | empty | Announce host names, comma separated; a parent domain also matches its subdomains (`example.org` matches `tracker.example.org`, never `notexample.org`). Seeding torrents from these get searched |
 | `TARGETS` | empty | `name\|torznab_url`, comma separated. The indexers to search, if you don't pick them from Prowlarr |
 | `TORZNAB_APIKEY` | empty | Added as `apikey=` to every Torznab request (e.g. your Prowlarr API key) |
+| `DOWNLOAD_HOSTS` | empty | `.torrent` files are only downloaded from the host of the indexer that was searched (Prowlarr and Jackett links point at themselves), redirects included. Extra host names allowed for downloads, comma separated (subdomains included), e.g. when Prowlarr's per-indexer "Redirect" option sends downloads to the tracker, or Prowlarr's links use another name than `PROWLARR_URL` |
+| `TRUSTED_PROXIES` | empty | IP addresses or networks (`192.0.2.10`, `198.51.100.0/24`) of reverse proxies whose `X-Forwarded-Proto` header is believed. Needed when you open Twinarr through an https reverse proxy: without it the sign-in cookie is not marked Secure and form posts are refused as cross-site. Empty = the header is ignored |
 | `QBIT_URL` | `http://qbittorrent:8080` | qBittorrent WebUI |
 | `QBIT_USER` / `QBIT_PASS` | empty | WebUI login. Leave empty if the WebUI skips auth for Twinarr's network |
 | `RUN_AT` | `03:30` | Daily run time, container local time (`TZ`) |
@@ -139,7 +141,12 @@ cross-seeding. Most do. Some limit API calls per day.
   from the container's network.
 - **`0 torrents seeding from source trackers`**: `SOURCE_TRACKERS` is matched against the announce
   **host name** only (never the path or passkey). Look at a torrent's Trackers tab in qBittorrent and
-  use part of that host.
+  use that host, or its parent domain. Pieces of a name (`tracker` for `tracker.example.org`) no longer
+  match since 0.5.2.
+- **`could not read ... not the indexer's host`**: the search result's download link (or a redirect)
+  points at another host than the indexer. If that host is right, add it to `DOWNLOAD_HOSTS`.
+- **"cross-site request refused" behind an https reverse proxy**: add the proxy's address (as Twinarr
+  sees it; the container log names it) to `TRUSTED_PROXIES`.
 - **`search failed ... torznab error 100`**: wrong API key. Put it in `TORZNAB_APIKEY` or in the
   `TARGETS` URLs, not both.
 - **A twin stays stopped with tag `twinarr-mismatch`**: the data check did not reach 100%, so the files

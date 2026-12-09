@@ -30,7 +30,10 @@ One file, `twinarr.py`:
   `save_settings` (lists `tracker_hosts` from qBittorrent and `prowlarr_indexers`), `/run`, `/health`.
   Built-in login (0.5.0): `login` table (one row), first visitor creates it on `/setup` (only under an IP,
   `localhost` or `ALLOWED_HOSTS`), then `/login` + signed cookie (`make_session` / `session_ok`), `/logout`,
-  `reset-login` CLI. `UI_PASSWORD` (basic auth) still wins when set. POSTs need a same-origin `Origin`/`Referer`.
+  `reset-login` CLI. `UI_PASSWORD` (basic auth) still wins when set. POSTs need a same-origin `Origin`/`Referer`
+  (scheme + host); `X-Forwarded-Proto` counts only from `TRUSTED_PROXIES` (`Web.scheme`).
+- `fetch_torrent` / `download_allowed`: a result's download link and every redirect must be http(s) on the
+  searched indexer's host or a `DOWNLOAD_HOSTS` name (`host_in`: whole names or subdomains, never substrings).
 - Settings: `Config(saved)` reads the environment, then values saved on the settings page (`settings`
   table) win.
 - `main`: `daemon` (scheduler + web), `once`, `status`, `reset-login`.
@@ -96,7 +99,8 @@ or change one: update both, give it a safe default, and add a CHANGELOG line.
 - Every page except `/health` needs the login. Never store or log the password (only the PBKDF2 hash),
   keep the first-login insert atomic (one-row table), keep the Host check on `/setup`, keep the
   same-origin check on every POST, and never show API keys or tracker passkeys on a page.
-- Outbound access needed: qBittorrent, the Torznab URLs, Prowlarr (optional).
+- Outbound access needed: qBittorrent, the Torznab URLs, Prowlarr (optional). Never open a URL taken from an
+  indexer answer without `download_allowed` (SSRF), and never trust forwarded headers from unlisted peers.
 
 ## Releases
 

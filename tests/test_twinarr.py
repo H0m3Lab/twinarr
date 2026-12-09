@@ -81,6 +81,15 @@ class Matching(unittest.TestCase):
         self.assertFalse(t.tracker_matches(urls, ["abc"]))  # path/passkey never matches
         self.assertFalse(t.tracker_matches([""], ["source.example"]))
 
+    def test_tracker_matches_whole_host_names(self):
+        # 0.5.2: a source is a host name or a parent domain, never a piece of one
+        m = t.tracker_matches
+        self.assertTrue(m(["https://source.example/announce"], ["source.example"]))
+        self.assertTrue(m(["https://Tracker.Source.Example/announce"], ["source.example"]))
+        self.assertFalse(m(["https://notsource.example/announce"], ["source.example"]))
+        self.assertFalse(m(["https://source.example.attacker.test/announce"], ["source.example"]))
+        self.assertFalse(m(["https://tracker.source.example/announce"], ["source"]))
+
 
 class Torznab(unittest.TestCase):
     def test_parse(self):
@@ -666,12 +675,12 @@ class WebLogin(unittest.TestCase):
         c.close()
         t.FAILS.clear()
 
-    def call(self, method, path, form=None, cookie=None, origin=True, host=None):
+    def call(self, method, path, form=None, cookie=None, origin=True, host=None, headers=None):
         import http.client
         import urllib.parse
-        h = {"Host": host or f"127.0.0.1:{self.port}"}
+        h = {"Host": host or f"127.0.0.1:{self.port}", **(headers or {})}
         if origin:
-            h["Origin"] = self.origin
+            h["Origin"] = origin if isinstance(origin, str) else self.origin
         if cookie:
             h["Cookie"] = f"{t.COOKIE}={cookie}"
         body = None
@@ -770,18 +779,50 @@ class WebLogin(unittest.TestCase):
         self.assertEqual(self.call("GET", "/", cookie=copied)[0], 303)
 
     def test_secure_cookie_behind_https_proxy(self):
-        import http.client
-        import urllib.parse
-        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
-        c.request("POST", "/setup", body=urllib.parse.urlencode(
-            {"user": "owner", "pw": "correct horse battery", "pw2": "correct horse battery"}),
-            headers={"Host": f"127.0.0.1:{self.port}", "Origin": self.origin, "X-Forwarded-Proto": "https",
-                     "Content-Type": "application/x-www-form-urlencoded"})
-        r = c.getresponse()
-        r.read()
-        c.close()
-        self.assertIn("; Secure", r.getheader("Set-Cookie"))
-        self.assertNotIn("Secure", self.call("POST", "/login", {"user": "owner", "pw": "correct horse battery"})[2])
+        os.environ["TRUSTED_PROXIES"] = "127.0.0.1"
+        try:
+            https = f"https://127.0.0.1:{self.port}"
+            code, _, set_cookie, _ = self.setup(origin=https, headers={"X-Forwarded-Proto": "https"})
+            self.assertEqual(code, 303)
+            self.assertIn("; Secure", set_cookie)
+            # the same trusted proxy over plain http: no Secure flag
+            code, _, set_cookie, _ = self.call("POST", "/login", {"user": "owner", "pw": "correct horse battery"})
+            self.assertEqual(code, 303)
+            self.assertNotIn("Secure", set_cookie)
+        finally:
+            os.environ.pop("TRUSTED_PROXIES", None)
+
+    def test_forwarded_proto_ignored_from_unknown_peer(self):
+        # 0.5.2: any client could send X-Forwarded-Proto; only TRUSTED_PROXIES are believed
+        code, _, set_cookie, _ = self.setup(headers={"X-Forwarded-Proto": "https"})
+        self.assertEqual(code, 303)
+        self.assertNotIn("Secure", set_cookie)
+
+    def test_origin_scheme_must_match(self):
+        # 0.5.2: same host name but another scheme is another origin
+        self.assertEqual(self.setup(origin=f"https://127.0.0.1:{self.port}")[0], 403)
+        self.assertEqual(self.setup(origin=f"https://127.0.0.1:{self.port}",
+                                    headers={"X-Forwarded-Proto": "https"})[0], 403)  # untrusted peer
+        self.assertIsNone(t.get_login())
+        os.environ["TRUSTED_PROXIES"] = "127.0.0.1"
+        try:  # behind a trusted https proxy the http origin is the foreign one
+            self.assertEqual(self.setup(headers={"X-Forwarded-Proto": "https"})[0], 403)
+            self.assertIsNone(t.get_login())
+        finally:
+            os.environ.pop("TRUSTED_PROXIES", None)
+
+    def test_trusted_proxies_setting(self):
+        os.environ["TRUSTED_PROXIES"] = "192.0.2.10, 198.51.100.0/24, not-an-ip"
+        try:
+            nets = t.Config().trusted_proxies
+        finally:
+            os.environ.pop("TRUSTED_PROXIES", None)
+        self.assertTrue(t.peer_trusted("192.0.2.10", nets))
+        self.assertTrue(t.peer_trusted("198.51.100.7", nets))
+        self.assertFalse(t.peer_trusted("192.0.2.11", nets))
+        self.assertFalse(t.peer_trusted("::ffff:192.0.2.11", nets))
+        self.assertTrue(t.peer_trusted("::ffff:192.0.2.10", nets))
+        self.assertFalse(t.peer_trusted("192.0.2.10", t.Config().trusted_proxies))  # default: none
 
     def test_bad_content_length_does_not_hang(self):
         import http.client
@@ -819,6 +860,100 @@ class WebLogin(unittest.TestCase):
         code, _, _, body = self.call("POST", "/login", {"user": "owner", "pw": "correct horse battery"})
         self.assertEqual(code, 429)
         self.assertIn("Too many", body)
+
+
+class DownloadHosts(unittest.TestCase):
+    """0.5.2: a Torznab answer cannot make Twinarr open any URL it likes (SSRF into the local network).
+    One local server stands for both the indexer (as 127.0.0.1) and an internal service (as localhost)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import threading
+        from http.server import BaseHTTPRequestHandler
+        hits = cls.hits = []
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                hits.append((self.headers.get("Host", "").split(":")[0], self.path))
+                if self.path.startswith("/1/go"):
+                    self.send_response(302)
+                    self.send_header("Location", f"http://localhost:{cls.port}/internal-redirected")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = b"not a torrent"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        cls.srv = t.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        cls.port = cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+
+    class QB:
+        def torrents(self, hashes=None):
+            return [{"hash": "aa", "name": "Show.S01E01.mkv", "progress": 1, "state": "uploading", "tags": "",
+                     "tracker": "https://tracker.source.example/a/announce"}]
+
+        def trackers(self, h):
+            return []
+
+        def files(self, h):
+            return {"Show.S01E01.mkv": 1000}
+
+    def run_with(self, links, download_hosts=()):
+        from types import SimpleNamespace
+        cfg = SimpleNamespace(sources=["source.example"], targets=[("idx", f"http://127.0.0.1:{self.port}/1/api")],
+                              delay=0, mode="report", tag="twinarr", apikey="",
+                              download_hosts=list(download_hosts))
+        old = t.torznab_search
+        t.torznab_search = lambda url, key, q: [{"title": "x", "size": 1000, "link": u} for u in links]
+        self.hits.clear()
+        try:
+            with self.assertLogs("twinarr", "INFO"):
+                t.run_once(cfg, self.QB(), t.open_db(":memory:"))
+        finally:
+            t.torznab_search = old
+        return list(self.hits)
+
+    def test_link_to_another_host_is_never_opened(self):
+        hits = self.run_with([f"http://localhost:{self.port}/internal", f"http://127.0.0.1:{self.port}/1/download"])
+        self.assertNotIn(("localhost", "/internal"), hits)
+        self.assertIn(("127.0.0.1", "/1/download"), hits)  # the indexer's own download link still works
+
+    def test_redirect_to_another_host_is_not_followed(self):
+        hits = self.run_with([f"http://127.0.0.1:{self.port}/1/go"])
+        self.assertIn(("127.0.0.1", "/1/go"), hits)
+        self.assertNotIn(("localhost", "/internal-redirected"), hits)
+
+    def test_download_hosts_setting_allows_more_hosts(self):
+        hits = self.run_with([f"http://127.0.0.1:{self.port}/1/go"], download_hosts=["localhost"])
+        self.assertIn(("localhost", "/internal-redirected"), hits)
+
+    def test_rule(self):
+        ok = t.download_allowed
+        idx = "http://prowlarr:9696/2/api"
+        self.assertTrue(ok("http://prowlarr:9696/2/download?apikey=k&link=x", idx, []))
+        self.assertTrue(ok("HTTPS://PROWLARR/2/download", idx, []))
+        self.assertFalse(ok("file:///etc/passwd", idx, []))
+        self.assertFalse(ok("ftp://prowlarr/x.torrent", idx, []))
+        self.assertFalse(ok("http://169.254.169.254/latest/meta-data", idx, []))
+        self.assertFalse(ok("http://prowlarr.attacker.test/x", idx, []))
+        self.assertFalse(ok("http://evilprowlarr/x", idx, []))
+        self.assertFalse(ok("http://[bad/x", idx, []))
+        self.assertFalse(ok("", idx, []))
+        self.assertTrue(ok("https://dl.tracker-b.example/t/1", idx, ["tracker-b.example"]))
+        self.assertFalse(ok("https://tracker-b.example.attacker.test/t/1", idx, ["tracker-b.example"]))
+        self.assertTrue(ok("http://192.0.2.10/x", idx, ["192.0.2.10"]))
+        self.assertFalse(ok("http://1.192.0.2.10/x", idx, ["192.0.2.10"]))  # IPs match exactly
 
 
 if __name__ == "__main__":
