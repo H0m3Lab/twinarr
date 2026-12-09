@@ -34,7 +34,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 USER_AGENT = f"Twinarr/{VERSION}"
 SEEDING_STATES = {"uploading", "stalledUP", "forcedUP", "queuedUP"}
 CHECKING_STATES = {"checkingUP", "checkingDL", "checkingResumeData", "moving", "allocating", "metaDL"}
@@ -1165,11 +1165,11 @@ def settings_page(msg=""):
         idx = []
         errors.append(f"Could not read Prowlarr: {redact(str(e))}")
     for s in cfg.sources:  # keep picked hosts visible even with no torrent right now
-        if not any(s in h for h in hosts):
+        if not any(host_in(h, [s]) for h in hosts):
             hosts[s] = 0
     src_rows = "".join(
         f"<tr><td><input type='checkbox' name='src' value='{esc(h)}' id='s{i}'"
-        f"{' checked' if any(s in h for s in cfg.sources) else ''}></td>"
+        f"{' checked' if host_in(h, cfg.sources) else ''}></td>"
         f"<td><label for='s{i}'>{esc(h)}</label></td><td>{n}</td></tr>"
         for i, (h, n) in enumerate(sorted(hosts.items(), key=lambda x: -x[1]))) \
         or "<tr><td class='mut' colspan='3'>No torrents in qBittorrent.</td></tr>"

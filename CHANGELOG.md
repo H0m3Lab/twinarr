@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-09
+
+### Security
+- The settings page pre-ticked any tracker whose name merely contained a source tracker name (`notexample.org`
+  for `example.org`), so saving the page made it a source. It now uses the same whole-name/sub-domain match as
+  the runs (`host_in`).
+
 ## [0.5.2] - 2026-12-09
 
 ### Security

@@ -956,5 +956,33 @@ class DownloadHosts(unittest.TestCase):
         self.assertFalse(ok("http://1.192.0.2.10/x", idx, ["192.0.2.10"]))  # IPs match exactly
 
 
+
+class SettingsSourceMatch(unittest.TestCase):
+    """2026-12-09 Antigravity audit: the settings page pre-ticked any tracker whose name merely CONTAINED a source
+    name (notexample.org for example.org), so saving the page made it a source tracker."""
+
+    def test_only_whole_names_are_ticked(self):
+        from unittest import mock
+        tmp = tempfile.mkdtemp()
+        old_db, old_env = t.DB_PATH, dict(os.environ)
+        try:
+            t.DB_PATH = os.path.join(tmp, "twinarr.db")
+            t.db_conn().close()
+            os.environ.update({"SOURCE_TRACKERS": "example.org", "TARGETS": "", "QBIT_URL": "http://127.0.0.1:9"})
+            os.environ.pop("PROWLARR_URL", None)
+            hosts = {"tracker.example.org": 3, "notexample.org": 2, "example.org.attacker.test": 1}
+            with mock.patch.object(t, "tracker_hosts", return_value=dict(hosts)):
+                page = t.settings_page()
+            ticked = lambda h: f"value='{h}'" in page and f"value='{h}' id" in page and \
+                page.split(f"value='{h}'", 1)[1].split(">", 1)[0].strip().endswith("checked")
+            self.assertTrue(ticked("tracker.example.org"))
+            self.assertFalse(ticked("notexample.org"))
+            self.assertFalse(ticked("example.org.attacker.test"))
+            self.assertNotIn("value='example.org'", page, "a picked source with torrents under a subdomain is not added again")
+        finally:
+            t.DB_PATH = old_db
+            os.environ.clear()
+            os.environ.update(old_env)
+
 if __name__ == "__main__":
     unittest.main()
