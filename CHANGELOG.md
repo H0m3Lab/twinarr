@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-09
+
+### Security
+- Torznab searches followed redirects to any host, so a target indexer could make Twinarr request any address on
+  the LAN. A search may now be redirected only on the indexer's own host (like .torrent downloads).
+
 ## [0.5.4] - 2026-12-09
 
 ### Security

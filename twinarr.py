@@ -34,7 +34,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.5.4"
+VERSION = "0.5.5"
 USER_AGENT = f"Twinarr/{VERSION}"
 SEEDING_STATES = {"uploading", "stalledUP", "forcedUP", "queuedUP"}
 CHECKING_STATES = {"checkingUP", "checkingDL", "checkingResumeData", "moving", "allocating", "metaDL"}
@@ -420,9 +420,9 @@ def size_close(a, b, tolerance=0.01):
 
 # --------------------------------------------------------------------------- HTTP
 
-def http_get(url, timeout=60, max_bytes=20 * 1024 * 1024):
+def http_get(url, timeout=60, max_bytes=20 * 1024 * 1024, opener=None):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with (opener.open if opener else urllib.request.urlopen)(req, timeout=timeout) as r:
         return r.read(max_bytes + 1)[:max_bytes + 1]
 
 
@@ -522,7 +522,10 @@ def torznab_search(base_url, apikey, query):
     if apikey:
         params["apikey"] = apikey
     sep = "&" if "?" in base_url else "?"
-    return parse_torznab(http_get(base_url + sep + urllib.parse.urlencode(params)))
+    # a search may be redirected only on the indexer's own host (Claude audit 2026-12-09: a target could send
+    # Twinarr to any LAN address). Proven: tests DownloadHosts.test_search_redirect_stays_on_indexer
+    opener = urllib.request.build_opener(_CheckedRedirect(base_url, ()))
+    return parse_torznab(http_get(base_url + sep + urllib.parse.urlencode(params), opener=opener))
 
 
 # --------------------------------------------------------------------------- qBittorrent

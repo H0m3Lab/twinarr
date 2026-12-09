@@ -942,6 +942,13 @@ class DownloadHosts(unittest.TestCase):
         def files(self, h):
             return {"Show.S01E01.mkv": 1000}
 
+    def test_search_redirect_stays_on_indexer(self):
+        self.hits.clear()
+        with self.assertRaises(ValueError):
+            t.torznab_search(f"http://127.0.0.1:{self.port}/1/go", "", "Show")
+        self.assertNotIn(("localhost", "/internal-redirected"), self.hits)
+        self.assertIn(("127.0.0.1", "/1/go?t=search&q=Show"), self.hits)
+
     def run_with(self, links, download_hosts=()):
         from types import SimpleNamespace
         cfg = SimpleNamespace(sources=["source.example"], targets=[("idx", f"http://127.0.0.1:{self.port}/1/api")],
