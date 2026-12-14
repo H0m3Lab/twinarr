@@ -34,7 +34,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.5.5"
+VERSION = "0.5.6"
 USER_AGENT = f"Twinarr/{VERSION}"
 SEEDING_STATES = {"uploading", "stalledUP", "forcedUP", "queuedUP"}
 CHECKING_STATES = {"checkingUP", "checkingDL", "checkingResumeData", "moving", "allocating", "metaDL"}
@@ -269,6 +269,7 @@ def infohash(info_bytes):
 # --------------------------------------------------------------------------- spot check
 
 SPOT_PIECES = 8  # sample pieces read per twin: first, last and random ones in between (new draw every time)
+REFUSED_LIMIT = 3  # this many refused adds and none accepted = the run counts as failed
 RECHECK_GRACE = 900  # seconds a just-requested recheck may sit queued before 0% counts as a result
 
 
@@ -336,13 +337,16 @@ def spot_check(meta, save_path, path_map=(), count=SPOT_PIECES):
         plen, hashes, files = piece_plan(meta)
         if any(rel is not None and not safe_rel(rel) for rel, _ in files):
             return False                                   # a path that leaves the save folder: never the same data
+        # Broken piece data (no hashes, or not one per piece) proves nothing: without this, an empty list "matched"
+        if not hashes or plen <= 0 or len(hashes) != -(-sum(length for _, length in files) // plen):
+            return None
         for rel, length in files:
             if rel is not None and os.path.getsize(os.path.join(base, rel)) != length:
                 return None
         for i in spot_pieces(len(hashes), count):
             if hashlib.sha1(read_piece(base, files, plen, i)).digest() != hashes[i]:
                 return False
-    except (OSError, KeyError, ValueError, TypeError):
+    except Exception:  # unreadable files or a malformed .torrent: undecided, so never added unchecked
         return None
     return True
 
@@ -547,10 +551,28 @@ def add_accepted(body):
             and (res.get("success_count", 0) + res.get("pending_count", 0)) > 0)
 
 
+def add_refused(body):
+    """True when qBittorrent clearly did not take the torrent: "Fails." (4.x) or JSON that counts only failures.
+    Any other unexpected answer is not a refusal: the torrent may be in, so the run must stop and say so."""
+    body = (body or b"").strip()
+    if body == b"Fails.":
+        return True
+    try:
+        res = json.loads(body)
+    except ValueError:
+        return False
+    return (isinstance(res, dict) and bool(res.get("failure_count"))
+            and not res.get("success_count") and not res.get("pending_count"))
+
+
 def is_timeout(e):
     """True for a request that timed out (raised directly or wrapped in a URLError)."""
     return isinstance(e, TimeoutError) or (isinstance(e, urllib.error.URLError)
                                            and isinstance(e.reason, TimeoutError))
+
+
+class AddRefused(RuntimeError):
+    """qBittorrent answered, but does not want this .torrent (e.g. it finds it invalid)."""
 
 
 class QBit:
@@ -632,10 +654,17 @@ class QBit:
                      + torrent_bytes + b"\r\n")
         parts.append(f"--{boundary}--\r\n".encode())
         # never sent twice: a timed-out add may still have been accepted (inject_twin checks)
-        body = self._req("/api/v2/torrents/add", data=b"".join(parts), raw=True, retry=False,
-                         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            body = self._req("/api/v2/torrents/add", data=b"".join(parts), raw=True, retry=False,
+                             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        except urllib.error.HTTPError as e:
+            if e.code not in (400, 409, 415):  # others (403 signed out, 5xx) are not about this .torrent
+                raise
+            raise AddRefused(f"qBittorrent refused the torrent: HTTP {e.code}") from e
+        if add_refused(body):
+            raise AddRefused(f"qBittorrent refused the torrent: {body[:200]!r}")
         if not add_accepted(body):
-            raise RuntimeError(f"qBittorrent refused the torrent: {body[:200]!r}")
+            raise RuntimeError(f"qBittorrent gave an unknown answer to an add: {body[:200]!r}")
 
     def recheck(self, h):
         self._req("/api/v2/torrents/recheck", data={"hashes": h}, raw=True)
@@ -750,7 +779,7 @@ def run_once(cfg, qb, db):
     sources = pick_sources(qb, cfg)
     log.info("%d torrents seeding from source trackers; searching %d target(s); mode=%s",
              len(sources), len(cfg.targets), cfg.mode)
-    found = added = searches = 0
+    found = added = refused = searches = 0
     first = True
     seed_limits = {}  # target -> Prowlarr seed limits, read once per run
     for src in sources:
@@ -785,7 +814,17 @@ def run_once(cfg, qb, db):
                 except Exception as e:
                     log.warning("[%s] could not read %s: %s", target, res["title"], redact(str(e)))
                     continue
-                if info is None or not files_match(files, torrent_files(meta)):
+                # The .torrent comes from outside: a malformed one costs this result only, never the whole run.
+                try:
+                    if info is None:
+                        raise ValueError("no info part")
+                    same = files_match(files, torrent_files(meta))
+                except Exception as e:
+                    log.warning("[%s] skipped a broken .torrent for %s (%s)", target, src["name"], type(e).__name__)
+                    if outcome == "none":
+                        outcome = "bad-torrent"
+                    continue
+                if not same:
                     continue
                 h = infohash(info)
                 if h in known:
@@ -796,14 +835,23 @@ def run_once(cfg, qb, db):
                 found += 1
                 outcome = "match"
                 log.info("[%s] MATCH %s", target, src["name"])
-                if cfg.mode == "inject" and inject_twin(cfg, qb, db, seed_limits, target, url, src, data, h, files):
-                    known.add(h)
-                    added += 1
+                try:
+                    if cfg.mode == "inject" and inject_twin(cfg, qb, db, seed_limits, target, url, src, data, h, files):
+                        known.add(h)
+                        added += 1
+                except AddRefused as e:  # nothing was added or recorded, so the next run tries it again
+                    log.warning("[%s] %s: %s", target, src["name"], e)
+                    outcome = "add-refused"
+                    found -= 1
+                    refused += 1
+                    continue  # another result may be fine
                 break
             db.execute("INSERT OR REPLACE INTO searches VALUES (?,?,?,?,?)",
                        (src["hash"], target, now(), len(results), outcome))
             db.commit()
-    log.info("run done: %d match(es), %d added%s", found, added,
+    if refused >= REFUSED_LIMIT and not added:  # not one bad .torrent but e.g. a save path qBittorrent rejects
+        raise RuntimeError(f"qBittorrent refused all {refused} twins of this run, see the log")
+    log.info("run done: %d match(es), %d added, %d refused%s", found, added, refused,
              "" if cfg.mode == "inject" else " (report mode: nothing added)")
     return {"sources": len(sources), "searches": searches, "matches": found, "added": added}
 

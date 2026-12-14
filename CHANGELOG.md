@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-14
+
+### Fixed
+- One malformed `.torrent` from an indexer ended the whole daily run, and did so again every day. It is now skipped
+  (logged, outcome `bad-torrent`) and the run goes on with the next result.
+- A `.torrent` that qBittorrent refuses also ended the run. It is now logged (outcome `add-refused`) and tried again
+  on the next run. qBittorrent being unreachable or giving an unknown answer still ends the run, as before, and a run
+  in which every add (three or more) is refused is shown as failed.
+
+### Security
+- `VERIFY=spot`: a `.torrent` with no piece hashes passed the sample check without a single piece being compared.
+  A `.torrent` whose number of hashes does not fit its size now gets qBittorrent's full check.
+
 ## [0.5.5] - 2026-12-09
 
 ### Security
@@ -166,7 +179,11 @@ All notable changes to this project are documented here. The format follows
   Torznab target indexers, strict file-by-file matching, report and inject modes, data check before
   seeding (mismatches stay stopped), SQLite search history, `status` command.
 
-[Unreleased]: https://github.com/H0m3Lab/twinarr/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/H0m3Lab/twinarr/compare/v0.5.6...HEAD
+[0.5.6]: https://github.com/H0m3Lab/twinarr/compare/v0.5.5...v0.5.6
+[0.5.5]: https://github.com/H0m3Lab/twinarr/compare/v0.5.4...v0.5.5
+[0.5.4]: https://github.com/H0m3Lab/twinarr/compare/v0.5.3...v0.5.4
+[0.5.3]: https://github.com/H0m3Lab/twinarr/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/H0m3Lab/twinarr/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/H0m3Lab/twinarr/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/H0m3Lab/twinarr/compare/v0.4.2...v0.5.0

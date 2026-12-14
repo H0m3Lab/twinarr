@@ -997,6 +997,140 @@ class DownloadHosts(unittest.TestCase):
 
 
 
+class BadIndexerAnswers(unittest.TestCase):
+    """0.5.6: one broken .torrent (or one add qBittorrent refuses) costs only that result, never the whole run."""
+
+    class QB:
+        def __init__(self, refuse=()):
+            self.refuse, self.added = list(refuse), []
+
+        def torrents(self, hashes=None):
+            if hashes:
+                return [{"hash": hashes, "progress": 0, "ratio_limit": -2, "seeding_time_limit": -2}]
+            return [{"hash": "aa", "name": "Show.S01E01.1080p.WEB-GRP.mkv", "progress": 1, "state": "uploading",
+                     "tags": "", "tracker": "https://tracker.source.example/a", "save_path": "/data", "category": ""}]
+
+        def files(self, h):
+            return {"Show.S01E01.1080p.WEB-GRP.mkv": 1234}
+
+        def add_stopped(self, data, *a, **k):
+            if self.refuse:
+                raise self.refuse.pop(0)
+            self.added.append(data)
+
+        def recheck(self, h):
+            pass
+
+    def run_with(self, torrents, qb=None, targets=("one",)):
+        from types import SimpleNamespace
+        cfg = SimpleNamespace(sources=["source.example"], targets=[(x, "http://idx.example/api") for x in targets],
+                              delay=0, mode="inject", tag="twinarr", category="", verify="full", path_map=(),
+                              qbit_timeout=1, download_hosts=[], prowlarr_url="", prowlarr_key="",
+                              key_for=lambda url: "")
+        qb, db = qb or self.QB(), t.open_db(":memory:")
+        saved = (t.torznab_search, t.fetch_torrent, t.time.sleep)
+        t.torznab_search = lambda *a: [{"title": str(i), "size": 1234, "link": i} for i in range(len(torrents))]
+        t.fetch_torrent = lambda i, *a: torrents[i]
+        t.time.sleep = lambda s: None
+        try:
+            with self.assertLogs("twinarr", "INFO"):
+                stats = t.run_once(cfg, qb, db)
+        finally:
+            t.torznab_search, t.fetch_torrent, t.time.sleep = saved
+        return stats, qb, [r[0] for r in db.execute("SELECT outcome FROM searches ORDER BY target")]
+
+    BROKEN = [{"info": {}},                                            # no name, no files
+              {"info": {"name": "x", "files": [{"length": 1}]}},       # file without a path
+              {"info": {"name": "x", "files": 5}},
+              {"info": {"name": "x", "files": ["x"]}},
+              {"info": {"name": "x", "length": "big"}},
+              {"info": "text"},
+              ["not", "a", "dict"]]
+
+    def test_broken_torrent_is_skipped_and_the_good_one_is_still_used(self):
+        for bad in self.BROKEN:
+            with self.subTest(bad=bad):
+                stats, qb, outcome = self.run_with([benc(bad), benc(SINGLE)])
+                self.assertEqual((stats["added"], outcome), (1, ["match"]))
+                self.assertEqual(qb.added, [benc(SINGLE)])
+
+    def test_only_a_broken_torrent_is_recorded_and_the_run_goes_on(self):
+        stats, qb, outcome = self.run_with([benc({"info": {}})], targets=("one", "two"))
+        self.assertEqual((stats["searches"], outcome, qb.added), (2, ["bad-torrent", "bad-torrent"], []))
+
+    def test_deeply_nested_torrent_is_skipped(self):
+        stats, _, outcome = self.run_with([b"l" * 100000, benc(SINGLE)])
+        self.assertEqual((stats["added"], outcome), (1, ["match"]))
+
+    def test_refused_add_does_not_end_the_run(self):
+        qb = self.QB(refuse=[t.AddRefused("no")])
+        stats, qb, outcome = self.run_with([benc(SINGLE)], qb, targets=("one", "two"))
+        self.assertEqual((stats["added"], outcome), (1, ["add-refused", "match"]))
+
+    def test_after_a_refusal_the_next_result_is_tried(self):
+        stats, qb, outcome = self.run_with([benc(SINGLE), benc(SINGLE)], self.QB(refuse=[t.AddRefused("no")]))
+        self.assertEqual((stats["added"], stats["matches"], outcome), (1, 1, ["match"]))
+
+    def test_every_add_refused_makes_the_run_fail_visibly(self):
+        with self.assertRaisesRegex(RuntimeError, "refused all 3"):
+            self.run_with([benc(SINGLE)], self.QB(refuse=[t.AddRefused("no")] * 3), targets=("a", "b", "c"))
+
+    def test_spot_mode_leaves_a_torrent_without_hashes_to_qbittorrent(self):
+        from types import SimpleNamespace
+        seen = []
+        qb = self.QB()
+        qb.add_stopped = lambda *a, **k: seen.append(k["skip_checking"])
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "f.mkv"), "wb") as fh:
+                fh.write(b"z" * 100)
+            data = benc({"info": {"name": "f.mkv", "length": 100, "piece length": 64, "pieces": b""}})
+            cfg = SimpleNamespace(verify="spot", path_map=(), category="", tag="x", qbit_timeout=1,
+                                  prowlarr_url="", prowlarr_key="")
+            saved, t.time.sleep = t.time.sleep, lambda s: None
+            try:
+                t.inject_twin(cfg, qb, t.open_db(":memory:"), {}, "one", "http://idx.example/api",
+                              {"hash": "aa", "name": "f", "save_path": d}, data, "bb", {"f.mkv": 100})
+            finally:
+                t.time.sleep = saved
+        self.assertEqual(seen, [False])
+
+    def test_qbittorrent_being_down_still_ends_the_run(self):
+        with self.assertRaises(ConnectionError):
+            self.run_with([benc(SINGLE)], self.QB(refuse=[ConnectionError("down")]))
+
+    def test_which_add_answers_are_a_refusal(self):
+        import urllib.error
+        qb = t.QBit("http://qb.example", "", "")
+        for code, refused in ((415, True), (409, True), (403, False), (500, False)):
+            def fail(*a, code=code, **k):
+                raise urllib.error.HTTPError("http://qb.example", code, "x", None, None)
+            qb._req = fail
+            with self.subTest(code=code), self.assertRaises(t.AddRefused if refused else urllib.error.HTTPError):
+                qb.add_stopped(b"x", "/data", "", "")
+        for body in (b"Fails.", b'{"success_count":0,"failure_count":1,"pending_count":0}'):
+            qb._req = lambda *a, body=body, **k: body
+            with self.assertRaises(t.AddRefused):
+                qb.add_stopped(b"x", "/data", "", "")
+        # an answer we don't know may mean it was added: the run must end loudly, not file it as refused
+        for body in (b"<html>", b"{}", b'{"success_count":1,"failure_count":1}'):
+            qb._req = lambda *a, body=body, **k: body
+            with self.subTest(body=body), self.assertRaises(RuntimeError) as got:
+                qb.add_stopped(b"x", "/data", "", "")
+            self.assertNotIsInstance(got.exception, t.AddRefused)
+
+    def test_spot_check_never_passes_on_bad_piece_data(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "f.mkv"), "wb") as fh:
+                fh.write(b"z" * 100)
+            good = hashlib.sha1(b"z" * 64).digest() + hashlib.sha1(b"z" * 36).digest()
+            for pieces, plen, want in ((good, 64, True), (b"", 64, None), (good[:20], 64, None), (good, 0, None),
+                                       (good, -1, None), (7, 64, None), (good[:25], 64, False)):
+                meta = t.bdecode(benc({"info": {"name": "f.mkv", "length": 100, "piece length": plen,
+                                                "pieces": pieces}}))[0]
+                with self.subTest(pieces=pieces, plen=plen):
+                    self.assertIs(t.spot_check(meta, d), want)
+
+
 class SettingsSourceMatch(unittest.TestCase):
     """2026-12-09 Antigravity audit: the settings page pre-ticked any tracker whose name merely CONTAINED a source
     name (notexample.org for example.org), so saving the page made it a source tracker."""
