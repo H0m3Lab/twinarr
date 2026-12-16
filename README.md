@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.svg" alt="Twinarr logo" width="120"></p>
+
 # Twinarr
 
 **Seed the torrents you already have on more trackers, without downloading anything.**

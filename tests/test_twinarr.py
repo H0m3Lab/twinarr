@@ -734,6 +734,23 @@ class WebLogin(unittest.TestCase):
     def cookie_value(set_cookie):
         return set_cookie.split(";", 1)[0].split("=", 1)[1]
 
+    def test_logo_served_without_login(self):
+        """0.5.7: the logo and home-screen icon load before sign-in, as images, with no active content."""
+        import http.client
+        import re
+        for path, ctype in (("/logo.svg", "image/svg+xml"), ("/apple-touch-icon.png", "image/png")):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+            c.request("GET", path, headers={"Host": f"127.0.0.1:{self.port}"})
+            r = c.getresponse()
+            body = r.read()
+            c.close()
+            self.assertEqual((r.status, r.getheader("Content-Type"), r.getheader("X-Content-Type-Options")), (200, ctype, "nosniff"))
+        self.assertIsNone(re.search(rb"<script|foreignObject|href=|@import|\son[a-z]+=", t.LOGO_SVG, re.I))
+        self.assertEqual((t.TOUCH_ICON_PNG[1:4], int.from_bytes(t.TOUCH_ICON_PNG[16:20], "big")), (b"PNG", 180))
+        status, _, _, text = self.call("GET", "/setup")
+        self.assertIn("<link rel='icon' type='image/svg+xml' href='/logo.svg'>", text)
+        self.assertEqual(self.call("GET", "/settings")[:2], (303, "/setup"))
+
     def test_first_start_sends_everyone_to_setup(self):
         self.assertEqual(self.call("GET", "/")[:2], (303, "/setup"))
         self.assertEqual(self.call("POST", "/run")[:2], (303, "/setup"))
