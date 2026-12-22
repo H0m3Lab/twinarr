@@ -202,7 +202,8 @@ All notable changes to this project are documented here. The format follows
   Torznab target indexers, strict file-by-file matching, report and inject modes, data check before
   seeding (mismatches stay stopped), SQLite search history, `status` command.
 
-[Unreleased]: https://github.com/H0m3Lab/twinarr/compare/v0.5.6...HEAD
+[Unreleased]: https://github.com/H0m3Lab/twinarr/compare/v0.5.8...HEAD
+[0.5.8]: https://github.com/H0m3Lab/twinarr/compare/v0.5.7...v0.5.8
 [0.5.6]: https://github.com/H0m3Lab/twinarr/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/H0m3Lab/twinarr/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/H0m3Lab/twinarr/compare/v0.5.3...v0.5.4
