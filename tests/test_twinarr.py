@@ -742,7 +742,7 @@ class WebLogin(unittest.TestCase):
             c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
             c.request("GET", path, headers={"Host": f"127.0.0.1:{self.port}"})
             r = c.getresponse()
-            body = r.read()
+            self.assertTrue(r.read())
             c.close()
             self.assertEqual((r.status, r.getheader("Content-Type"), r.getheader("X-Content-Type-Options")), (200, ctype, "nosniff"))
         self.assertIsNone(re.search(rb"<script|foreignObject|href=|@import|\son[a-z]+=", t.LOGO_SVG, re.I))
