@@ -16,9 +16,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 - The example compose file runs the container read-only, without extra privileges and with capped logs. Add the same
-  lines to your own compose file: `read_only`, `tmpfs`, `cap_drop`, `security_opt`, `logging`.
+  lines to your own compose file: `read_only` (needs the `tmpfs` line too), `cap_drop`,
+  `security_opt`, `logging`. The container's user must own the data folder and `twinarr.db`.
 - Every page is sent with a content security policy, `nosniff` and a referrer policy; forms sent without a fixed length are refused.
-- `twinarr.db` is readable by its owner only.
+- `twinarr.db` is made readable by its owner only (a warning in the log when that is not possible).
 
 ### Docs
 - Plain-English code comments, section by section (no code changes).

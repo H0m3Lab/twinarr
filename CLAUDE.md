@@ -96,7 +96,7 @@ or change one: update both, give it a safe default, and add a CHANGELOG line.
 
 - Never hardcode credentials or private values (real IPs, host names, domains, keys, names, tracker
   names). Use placeholders like `tracker-a.example` / `192.0.2.10` in code, tests and docs.
-- Every page except `/health` needs the login. Never store or log the password (only the PBKDF2 hash),
+- Every page except `/health`, the logo files, `/setup` and `/login` needs the login. Never store or log the password (only the PBKDF2 hash),
   keep the first-login insert atomic (one-row table), keep the Host check on `/setup`, keep the
   same-origin check on every POST, and never show API keys or tracker passkeys on a page.
 - Outbound access needed: qBittorrent, the Torznab URLs, Prowlarr (optional). Never open a URL taken from an

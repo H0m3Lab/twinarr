@@ -1089,7 +1089,7 @@ def do_run(trigger):
                 settle_checks(cfg, qb, c)
             except Exception as e:
                 log.warning("could not settle new twins, next run settles them: %s", redact(str(e)))
-        c.execute("UPDATE runs SET finished_at=?, sources=?, searches=?, matches=?, added=? WHERE id=?",
+        c.execute("UPDATE runs SET error=NULL, finished_at=?, sources=?, searches=?, matches=?, added=? WHERE id=?",
                   (now(), st["sources"], st["searches"], st["matches"], st["added"], rid))
         c.commit()
         return True
@@ -1481,7 +1481,8 @@ def warn_untrusted_proxy(addr):
 
 
 # Every request ends up in do_GET or do_POST.
-# Open to anyone: /health, /logo.svg, /apple-touch-icon.png, /setup, /login. Everything else goes through authed() first.
+# Open to anyone: /health, /logo.svg, /apple-touch-icon.png, /setup, /login
+# (and the /logout form, which checks the session itself). Everything else goes through authed() first.
 # Every form also has to come from this page's own address (same_origin).
 class Web(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -1748,7 +1749,10 @@ def main(argv=None):
     os.makedirs(data_dir, exist_ok=True)
     DB_PATH = os.path.join(data_dir, "twinarr.db")
     c = db_conn()
-    os.chmod(DB_PATH, 0o600)  # holds the password hash and the key that signs sessions
+    try:
+        os.chmod(DB_PATH, 0o600)  # holds the password hash and the key that signs sessions
+    except OSError as e:  # another owner, or a share without file modes: worth a warning, never a reason not to start
+        log.warning("could not make twinarr.db private (%s); let the container's user own it", e)
     if args.command == "status":
         status(c)
         return 0

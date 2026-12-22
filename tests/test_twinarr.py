@@ -931,6 +931,16 @@ class WebLogin(unittest.TestCase):
             self.assertEqual(self.call("GET", "/health")[0], 503)
         self.assertEqual(self.call("GET", "/health")[0], 200)
 
+    def test_foreign_database_still_starts(self):
+        """The file mode cannot be changed (other owner, network share): a warning, and the command still works."""
+        import contextlib
+        import io
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"DATA_DIR": self.tmp}), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(t.os, "chmod", side_effect=PermissionError("not the owner")) as ch:
+            self.assertEqual(t.main(["reset-login"]), 0)
+            ch.assert_called_once()
+
     def test_interrupted_run_is_shown(self):
         c = t.db_conn()
         c.execute("INSERT INTO runs (started_at, trigger, mode) VALUES ('2026-01-01T00:00:00', 'schedule', 'report')")
