@@ -885,6 +885,63 @@ class WebLogin(unittest.TestCase):
         self.assertEqual(c.getresponse().status, 413)  # refused at once, no waiting for a body
         c.close()
 
+    def test_headers_on_every_page(self):
+        import http.client
+        for path in ("/setup", "/health", "/", "/nope"):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+            c.request("GET", path, headers={"Host": f"127.0.0.1:{self.port}"})
+            r = c.getresponse()
+            r.read()
+            c.close()
+            self.assertIn("default-src 'none'", r.getheader("Content-Security-Policy"), path)
+            self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff", path)
+
+    def test_chunked_form_refused(self):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        c.request("POST", "/login", body=iter([b"user=a"]), encode_chunked=True,
+                  headers={"Host": f"127.0.0.1:{self.port}", "Origin": self.origin, "Transfer-Encoding": "chunked"})
+        self.assertEqual(c.getresponse().status, 411)
+        c.close()
+
+    def test_unread_form_is_not_the_next_request(self):
+        """A refused post closes the connection, so a request hidden in its body is never answered."""
+        import socket
+        hidden = f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n"
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        s.sendall((f"POST /login HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nOrigin: http://evil.example\r\n"
+                   f"Content-Length: {len(hidden)}\r\n\r\n{hidden}").encode())
+        out = b""
+        while True:
+            try:
+                chunk = s.recv(65536)
+            except ConnectionResetError:
+                break
+            if not chunk:
+                break
+            out += chunk
+        s.close()
+        self.assertEqual(out.count(b"HTTP/1.1 "), 1)
+        self.assertIn(b" 403 ", out)
+
+    def test_health_checks_the_database(self):
+        import sqlite3
+        from unittest import mock
+        with mock.patch.object(t, "db_conn", side_effect=sqlite3.OperationalError("disk I/O error")):
+            self.assertEqual(self.call("GET", "/health")[0], 503)
+        self.assertEqual(self.call("GET", "/health")[0], 200)
+
+    def test_interrupted_run_is_shown(self):
+        c = t.db_conn()
+        c.execute("INSERT INTO runs (started_at, trigger, mode) VALUES ('2026-01-01T00:00:00', 'schedule', 'report')")
+        c.execute("INSERT INTO runs (started_at, finished_at, trigger) VALUES ('2026-01-01T00:00:00', 'x', 'manual')")
+        t.close_interrupted_runs(c)
+        self.assertEqual([r[0] for r in c.execute("SELECT error FROM runs ORDER BY id DESC LIMIT 2")],
+                         [None, "interrupted by a restart"])
+        c.execute("DELETE FROM runs")
+        c.commit()
+        c.close()
+
     def test_oversized_form_refused(self):
         _, _, set_cookie, _ = self.setup()
         before = t.current_config().run_at

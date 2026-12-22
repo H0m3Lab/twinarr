@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.8] - 2026-12-22
+
+### Added
+- Container health check: `/health` now also checks the database (503 when it cannot be read).
+
+### Fixed
+- A run cut off by a restart is shown as "interrupted by a restart" instead of looking like a finished run.
+
+### Security
+- The example compose file runs the container read-only, without extra privileges and with capped logs. Add the same
+  lines to your own compose file: `read_only`, `tmpfs`, `cap_drop`, `security_opt`, `logging`.
+- Every page is sent with a content security policy, `nosniff` and a referrer policy; forms sent without a fixed length are refused.
+- `twinarr.db` is readable by its owner only.
+
+### Docs
+- Plain-English code comments, section by section (no code changes).
+
 ## [0.5.7] - 2026-12-16
 
 ### Added

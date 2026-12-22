@@ -34,7 +34,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.5.7"
+VERSION = "0.5.8"
 USER_AGENT = f"Twinarr/{VERSION}"
 SEEDING_STATES = {"uploading", "stalledUP", "forcedUP", "queuedUP"}
 CHECKING_STATES = {"checkingUP", "checkingDL", "checkingResumeData", "moving", "allocating", "metaDL"}
@@ -1423,6 +1423,9 @@ def login_page(msg=""):
 CROSS_SITE = ("cross-site request refused (behind an https reverse proxy? add its address to "
               "TRUSTED_PROXIES)")
 WARNED_PROXIES = set()
+# What a page may load: its own inline style and the logo, nothing else. Twinarr's pages use no scripts, so none run.
+CSP = ("default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; "
+       "frame-ancestors 'none'")
 
 
 def warn_untrusted_proxy(addr):
@@ -1446,7 +1449,14 @@ class Web(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("Referrer-Policy", "same-origin")  # no-referrer would make browsers send Origin: null
         self.send_header("Cache-Control", cache)
+        if self.command == "POST" and not getattr(self, "form_read", False):
+            # answered before the form was read: its unread rest must not be taken for the next request
+            self.close_connection = True
+            self.send_header("Connection", "close")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -1495,16 +1505,19 @@ class Web(BaseHTTPRequestHandler):
         return f"{COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}"
 
     def read_form(self):
-        """The posted form, or None after answering 413 when the size is missing-negative-huge (a cut-off form
+        """The posted form, or None after answering 411 (no fixed length) or 413 when the size is missing-negative-huge (a cut-off form
         would save cut-off values, and the unread rest would stay on the connection)."""
+        if self.headers.get("Transfer-Encoding"):
+            self.send(411, "send the form with a Content-Length", "text/plain")
+            return None
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             n = -1
         if not 0 <= n <= 64 * 1024:
-            self.close_connection = True
-            self.send(413, "form too large or bad Content-Length", "text/plain", {"Connection": "close"})
+            self.send(413, "form too large or bad Content-Length", "text/plain")
             return None
+        self.form_read = True
         return urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True)
 
     def authed(self):
@@ -1556,11 +1569,20 @@ class Web(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
+            try:
+                c = db_conn()
+                try:
+                    c.execute("SELECT COUNT(*) FROM settings").fetchone()
+                finally:
+                    c.close()
+            except sqlite3.Error as e:
+                log.error("health: database: %s", e)
+                return self.send(503, "database problem", "text/plain")
             return self.send(200, "ok", "text/plain")
         if self.path in ("/logo.svg", "/apple-touch-icon.png"):
             svg = self.path == "/logo.svg"
             return self.send(200, LOGO_SVG if svg else TOUCH_ICON_PNG, "image/svg+xml" if svg else "image/png",
-                             {"X-Content-Type-Options": "nosniff"}, cache="public, max-age=86400")
+                             cache="public, max-age=86400")
         if self.path in ("/setup", "/login"):
             cfg = current_config()
             login = None if cfg.ui_password else get_login()
@@ -1586,6 +1608,7 @@ class Web(BaseHTTPRequestHandler):
             return self.send(500, "error, see the container log", "text/plain")
 
     def do_POST(self):
+        self.form_read = False  # one handler object serves every request on a connection
         if self.path in ("/setup", "/login", "/logout"):
             return self.login_post()
         if not self.authed():
@@ -1652,6 +1675,12 @@ class Web(BaseHTTPRequestHandler):
         return self.send(200, login_page("Wrong user name or password."))
 
 
+def close_interrupted_runs(c):
+    """At start: a run that never finished was cut off by a restart. Say so, instead of leaving it looking fine."""
+    c.execute("UPDATE runs SET finished_at = ?, error = 'interrupted by a restart' WHERE finished_at IS NULL", (now(),))
+    c.commit()
+
+
 def reset_login(c):
     c.execute("DELETE FROM login")
     c.commit()
@@ -1669,6 +1698,7 @@ def main(argv=None):
     os.makedirs(data_dir, exist_ok=True)
     DB_PATH = os.path.join(data_dir, "twinarr.db")
     c = db_conn()
+    os.chmod(DB_PATH, 0o600)  # holds the password hash and the key that signs sessions
     if args.command == "status":
         status(c)
         return 0
@@ -1683,6 +1713,9 @@ def main(argv=None):
         do_run("manual")
         last = db_conn().execute("SELECT error FROM runs ORDER BY id DESC LIMIT 1").fetchone()
         return 1 if last and last[0] else 0
+    c = db_conn()
+    close_interrupted_runs(c)
+    c.close()
     threading.Thread(target=scheduler, daemon=True).start()
     log.info("web UI on port %d%s, daily run at %s", cfg.ui_port,
              "" if cfg.ui_password or get_login() else " (no login yet: the first person to open the page creates it)",
