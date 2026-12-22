@@ -6,6 +6,14 @@ searches your *target* Torznab indexers for the identical release, and adds each
 match to qBittorrent pointing at the files you already have. qBittorrent verifies the
 data before anything seeds (or, with VERIFY=spot, Twinarr hashes sample pieces itself). Python standard library only.
 
+How it fits together
+  main() runs the web page and a scheduler in one process. Once a day do_run() does one pass: settle_checks (finish
+  what an earlier run left), run_once (search and add), settle_checks again (start what verified).
+  Reads: qBittorrent (torrents, files, trackers), the Torznab indexers, Prowlarr (optional), and with VERIFY=spot the
+  media files, read-only. Writes: /data/twinarr.db, and in inject mode new torrents in qBittorrent. It never writes,
+  moves or deletes a media file, and never touches the torrent a twin was made from.
+  Not trusted: everything an indexer sends (names, links, .torrent files) and everything a browser sends.
+
 By H0m3Lab - MIT license.
 """
 
@@ -36,6 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 VERSION = "0.5.8"
 USER_AGENT = f"Twinarr/{VERSION}"
+# qBittorrent's own state names. Only finished, seeding torrents are searched; a torrent in a checking state is not judged yet.
 SEEDING_STATES = {"uploading", "stalledUP", "forcedUP", "queuedUP"}
 CHECKING_STATES = {"checkingUP", "checkingDL", "checkingResumeData", "moving", "allocating", "metaDL"}
 TORZNAB_NS = "{http://torznab.com/schemas/2015/feed}"
@@ -46,6 +55,7 @@ log = logging.getLogger("twinarr")
 
 # --------------------------------------------------------------------------- config
 
+# The environment is read through here only. Saved settings (the web page) are laid over it in Config.
 def env(name, default=""):
     return os.environ.get(name, default).strip()
 
@@ -114,6 +124,7 @@ def peer_trusted(addr, networks):
     return any(ip in n for n in networks)
 
 
+# HH:MM, checked before it is saved and again at start-up.
 def valid_time(s):
     m = re.fullmatch(r"(\d{1,2}):(\d{2})", s or "")
     return bool(m) and int(m.group(1)) < 24 and int(m.group(2)) < 60
@@ -186,6 +197,7 @@ class Config:
             return ""
         return self.prowlarr_key if same else ""
 
+    # What still has to be set up, in plain words. A run refuses to start while there is any.
     def problems(self):
         out = []
         if not self.sources:
@@ -197,6 +209,8 @@ class Config:
 
 # --------------------------------------------------------------------------- bencode
 
+# The file format of .torrent files. The bytes come from an indexer, so anything malformed raises an error and the
+# caller skips that result.
 def bdecode(data):
     """Decode bencoded bytes. Returns (value, info_bytes) where info_bytes is the raw
     top-level 'info' dict (needed for the info-hash), or None."""
@@ -262,6 +276,7 @@ def torrent_files(meta):
     return out
 
 
+# A torrent's identity: two .torrent files with the same info part are the same torrent.
 def infohash(info_bytes):
     return hashlib.sha1(info_bytes).hexdigest()
 
@@ -357,6 +372,7 @@ def norm_path(p):
     return p.replace("\\", "/").strip("/")
 
 
+# The rule that makes a twin a twin. Names alone never count.
 def files_match(source_files, candidate_files):
     """Strict: identical set of relative paths with identical sizes."""
     a = {norm_path(k): v for k, v in source_files.items()}
@@ -418,12 +434,14 @@ def tracker_matches(tracker_urls, sources):
     return any(host_in(h, sources) for h in hosts)
 
 
+# A cheap first filter on the indexer's rounded size, before a .torrent is downloaded. files_match decides.
 def size_close(a, b, tolerance=0.01):
     return a > 0 and b > 0 and abs(a - b) <= a * tolerance
 
 
 # --------------------------------------------------------------------------- HTTP
 
+# Reads at most max_bytes + 1, so an endless answer cannot fill the memory; a cut-off answer then fails to parse.
 def http_get(url, timeout=60, max_bytes=20 * 1024 * 1024, opener=None):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with (opener.open if opener else urllib.request.urlopen)(req, timeout=timeout) as r:
@@ -491,12 +509,14 @@ def fetch_torrent(url, index_url, extra_hosts=(), timeout=60):
     return data
 
 
+# Search and download links carry API keys and passkeys: every error text goes through this before it is logged or shown.
 def redact(url):
     return re.sub(r"(apikey|passkey|key|token)=[^&]+", r"\1=***", url, flags=re.I)
 
 
 # --------------------------------------------------------------------------- Torznab
 
+# The answer comes from outside; one that cannot be parsed raises, and the caller skips that search.
 def parse_torznab(xml_bytes):
     """-> [{'title', 'size', 'link'}]"""
     root = ET.fromstring(xml_bytes)
@@ -575,6 +595,7 @@ class AddRefused(RuntimeError):
     """qBittorrent answered, but does not want this .torrent (e.g. it finds it invalid)."""
 
 
+# --- Client for qBittorrent's web API. Changes things only in inject mode, and only torrents Twinarr added itself.
 class QBit:
     RETRIES = 3  # attempts per request when qBittorrent is too busy to answer
 
@@ -638,9 +659,12 @@ class QBit:
         return [t["url"] for t in self._req("/api/v2/torrents/trackers?hash=" + h)
                 if t.get("url", "").startswith(("http", "udp"))]
 
+    # Name and size per file, in the same form torrent_files() gives, so the two can be compared.
     def files(self, h):
         return {f["name"]: int(f["size"]) for f in self._req("/api/v2/torrents/files?hash=" + h)}
 
+    # Adds the .torrent stopped, next to the files that are already there. Stopped matters: a started torrent whose data
+    # differs would download over the user's files.
     def add_stopped(self, torrent_bytes, savepath, category, tags, skip_checking=False):
         boundary = uuid.uuid4().hex
         fields = {"savepath": savepath, "category": category, "tags": tags,
@@ -666,6 +690,7 @@ class QBit:
         if not add_accepted(body):
             raise RuntimeError(f"qBittorrent gave an unknown answer to an add: {body[:200]!r}")
 
+    # Asks qBittorrent to read all the data again, and remembers when (see settle_checks).
     def recheck(self, h):
         self._req("/api/v2/torrents/recheck", data={"hashes": h}, raw=True)
         RECHECKED[h.lower()] = time.time()
@@ -727,6 +752,8 @@ def prowlarr_seed_limits(cfg, target_url):
 
 # --------------------------------------------------------------------------- state
 
+# searches = what was looked for and how it ended; twins = every torrent added and its data-check state; runs = history.
+# History only: losing it costs repeated searches, never a torrent or a file.
 SCHEMA = [
     """CREATE TABLE IF NOT EXISTS searches (
         source_hash TEXT, target TEXT, searched_at TEXT, results INTEGER, outcome TEXT,
@@ -759,6 +786,7 @@ def now():
 
 # --------------------------------------------------------------------------- run
 
+# The torrents to find twins for: complete, seeding, from a source tracker, and not a twin Twinarr added itself.
 def pick_sources(qb, cfg):
     out = []
     for t in qb.torrents():
@@ -774,6 +802,8 @@ def pick_sources(qb, cfg):
     return out
 
 
+# One search pass over every source torrent and target. A failed search or a bad result is logged and skipped.
+# qBittorrent failing ends the run, because nothing can be judged without it.
 def run_once(cfg, qb, db):
     known = {t["hash"].lower() for t in qb.torrents()}
     sources = pick_sources(qb, cfg)
@@ -987,6 +1017,7 @@ def settle_checks(cfg, qb, db):
         time.sleep(15)
 
 
+# The next moment the clock shows run_at (local time).
 def next_run(run_at, now_dt=None):
     now_dt = now_dt or datetime.now()
     hh, mm = (int(x) for x in run_at.split(":"))
@@ -994,6 +1025,7 @@ def next_run(run_at, now_dt=None):
     return t if t > now_dt else t + timedelta(days=1)
 
 
+# The `status` command: a text summary for the terminal.
 def status(db):
     for r in db.execute("SELECT started_at, trigger, sources, searches, matches, added, error "
                         "FROM runs ORDER BY id DESC LIMIT 1"):
@@ -1013,6 +1045,7 @@ def status(db):
 
 DB_PATH = None
 RECHECKED = {}  # twin hash -> time a recheck was asked for (this process)
+# One run at a time: the schedule and the Run now button share this lock.
 RUN_LOCK = threading.Lock()
 RUNNING = {"since": None}
 
@@ -1030,6 +1063,7 @@ def current_config(c=None):
     return Config(load_saved(c))
 
 
+# Always leaves a row in `runs`, with the error when it failed, so an old success never hides a new failure.
 def do_run(trigger):
     """One full pass. Returns False if a run is already going."""
     if not RUN_LOCK.acquire(blocking=False):
@@ -1072,6 +1106,7 @@ def do_run(trigger):
         RUN_LOCK.release()
 
 
+# Re-reads the saved time every 20 seconds, so a change applies at once. last_fired stops a second run in the same minute.
 def scheduler():
     last_fired = None
     while True:
@@ -1101,6 +1136,7 @@ def prowlarr_indexers(cfg):
                    if x.get("protocol") == "torrent" and x.get("enable", True)), key=lambda x: x["name"].lower())
 
 
+# For the settings page: which trackers there are to choose from.
 def tracker_hosts(cfg):
     """{host: number of completed torrents} from qBittorrent's working tracker per torrent."""
     qb = QBit(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass, cfg.qbit_timeout)
@@ -1142,10 +1178,12 @@ STATUS_LABEL = {"seeding": ("ok", "seeding"), "checking": ("mut", "checking data
                 "mismatch": ("bad", "data check failed, stopped"), "gone": ("mut", "removed from client")}
 
 
+# Torrent names and indexer names come from outside: every value goes through this before it is put in a page.
 def esc(v):
     return html.escape("" if v is None else str(v))
 
 
+# The frame around every page. nav=False for the sign-in pages.
 def page(title, body, refresh=False, nav=True):
     meta = "<meta http-equiv='refresh' content='15'>" if refresh else ""
     links = ""
@@ -1171,6 +1209,7 @@ def fmt_time(iso):
         return iso
 
 
+# Refreshes itself only while a run is going.
 def status_page(msg=""):
     c = db_conn()
     try:
@@ -1223,6 +1262,7 @@ def status_page(msg=""):
     return page("Twinarr", body, refresh=bool(running))
 
 
+# Reads the choices live from qBittorrent and Prowlarr. When one cannot be read the page says so and still opens.
 def settings_page(msg=""):
     cfg = current_config()
     errors = []
@@ -1271,6 +1311,8 @@ def settings_page(msg=""):
     return page("Twinarr settings", body)
 
 
+# Everything from the form is checked against a pattern or against Prowlarr's own list. When Prowlarr cannot be read
+# nothing is saved, so a hiccup cannot wipe the chosen sites.
 def save_settings(form):
     c = db_conn()
     try:
@@ -1314,6 +1356,7 @@ FAILS_LOCK = threading.Lock()
 MAX_FAILS, FAIL_WINDOW = 10, 900
 
 
+# Slow on purpose (600,000 rounds): a stolen database does not give the password away cheaply.
 def hash_pw(pw, salt=None, iterations=PBKDF2_ITER):
     salt = salt if salt is not None else secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, iterations)
@@ -1365,6 +1408,7 @@ def end_all_sessions():
         c.close()
 
 
+# The cookie: user, expiry and a signature made with the login's own key. Nobody without that key can make one.
 def make_session(user, key, days=SESSION_DAYS):
     msg = f"{user}|{int(time.time()) + days * 86400}"
     sig = hmac.new(bytes.fromhex(key), msg.encode(), hashlib.sha256).hexdigest()
@@ -1436,6 +1480,9 @@ def warn_untrusted_proxy(addr):
                     "ignored. If it is your reverse proxy, add its address to TRUSTED_PROXIES", addr)
 
 
+# Every request ends up in do_GET or do_POST.
+# Open to anyone: /health, /logo.svg, /apple-touch-icon.png, /setup, /login. Everything else goes through authed() first.
+# Every form also has to come from this page's own address (same_origin).
 class Web(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30  # a client that stops sending mid-request cannot hold a thread forever
@@ -1520,6 +1567,7 @@ class Web(BaseHTTPRequestHandler):
         self.form_read = True
         return urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True)
 
+    # True when signed in. Otherwise the answer (a redirect or 401) has already been sent.
     def authed(self):
         cfg = current_config()
         pw = cfg.ui_password
@@ -1628,6 +1676,7 @@ class Web(BaseHTTPRequestHandler):
             return self.send(303, "", headers={"Location": "/"})
         return self.send(404, "not found", "text/plain")
 
+    # /setup, /login and /logout: the three forms that work without being signed in.
     def login_post(self):
         cfg = current_config()
         if cfg.ui_password:
@@ -1686,6 +1735,7 @@ def reset_login(c):
     c.commit()
 
 
+# --- Start: commands, then the web page and the scheduler
 def main(argv=None):
     global DB_PATH
     ap = argparse.ArgumentParser(description="Twinarr: seed the same torrent on more trackers.")
