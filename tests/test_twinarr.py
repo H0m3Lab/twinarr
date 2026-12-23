@@ -1123,6 +1123,15 @@ class BadIndexerAnswers(unittest.TestCase):
             t.torznab_search, t.fetch_torrent, t.time.sleep = saved
         return stats, qb, [r[0] for r in db.execute("SELECT outcome FROM searches ORDER BY target")]
 
+    def test_different_data_is_no_match_and_the_next_result_is_tried(self):
+        from unittest import mock
+        with mock.patch.object(t, "inject_twin", side_effect=[False, True]) as inject:   # False = spot check failed
+            stats, _, outcome = self.run_with([benc(SINGLE), benc(SINGLE)])
+        self.assertEqual((inject.call_count, stats["added"], stats["matches"], outcome), (2, 1, 1, ["match"]))
+        with mock.patch.object(t, "inject_twin", side_effect=[False]):
+            stats, _, outcome = self.run_with([benc(SINGLE)])
+        self.assertEqual((stats["added"], stats["matches"], outcome), (0, 0, ["mismatch"]))
+
     BROKEN = [{"info": {}},                                            # no name, no files
               {"info": {"name": "x", "files": [{"length": 1}]}},       # file without a path
               {"info": {"name": "x", "files": 5}},
@@ -1233,14 +1242,72 @@ class SettingsSourceMatch(unittest.TestCase):
                 page = t.settings_page()
             ticked = lambda h: f"value='{h}'" in page and f"value='{h}' id" in page and \
                 page.split(f"value='{h}'", 1)[1].split(">", 1)[0].strip().endswith("checked")
-            self.assertTrue(ticked("tracker.example.org"))
+            self.assertTrue(ticked("example.org"))
+            self.assertIn("<td>3</td>", page, "the count of its hosts")
             self.assertFalse(ticked("notexample.org"))
             self.assertFalse(ticked("example.org.attacker.test"))
-            self.assertNotIn("value='example.org'", page, "a picked source with torrents under a subdomain is not added again")
+            self.assertNotIn("value='tracker.example.org'", page, "one row for the name as typed, not one per host")
         finally:
             t.DB_PATH = old_db
             os.environ.clear()
             os.environ.update(old_env)
+
+class SettingsSave(unittest.TestCase):
+    """0.5.9: saving an unrelated setting changes neither the sites nor the source names."""
+
+    def setUp(self):
+        import json
+        self.old = (t.DB_PATH, dict(os.environ))
+        t.DB_PATH = os.path.join(tempfile.mkdtemp(), "twinarr.db")
+        os.environ.update({"PROWLARR_URL": "http://127.0.0.1:9", "PROWLARR_APIKEY": "k", "QBIT_URL": "http://127.0.0.1:9",
+                           "SOURCE_TRACKERS": "", "TARGETS": ""})
+        self.idx = [{"id": 2, "name": "One"}, {"id": 3, "name": "Two"}]
+        c = t.db_conn()
+        c.execute("INSERT INTO settings VALUES ('targets', ?)", (json.dumps(self.idx),))
+        c.execute("INSERT INTO settings VALUES ('sources', 'example.org,a.example.net')")
+        c.commit()
+        c.close()
+
+    def tearDown(self):
+        t.DB_PATH = self.old[0]
+        os.environ.clear()
+        os.environ.update(self.old[1])
+
+    def round_trip(self, at_open, at_save, change=lambda f: f):
+        """Open the page, send its form back as a browser does, return the saved (targets, sources)."""
+        import html
+        import json
+        import re
+        from unittest import mock
+        with mock.patch.object(t, "tracker_hosts", return_value={"b.example.org": 4, "a.example.net": 1, "other.test": 2}):
+            with mock.patch.object(t, "prowlarr_indexers", **at_open):
+                page = t.settings_page()
+        form = {"run_at": ["05:00"], "mode": ["report"], "src_extra": [""]}
+        for tag in re.findall(r"<input type='(?:checkbox|hidden)'[^>]*>", page):
+            if "hidden" in tag or tag.endswith(" checked>"):
+                name, value = re.search(r"name='([^']+)' value='([^']*)'", tag).groups()
+                form.setdefault(name, []).append(html.unescape(value))
+        with mock.patch.object(t, "prowlarr_indexers", **at_save):
+            self.assertEqual(t.save_settings(change(form)), "Saved.")
+        c = t.db_conn()
+        saved = t.load_saved(c)
+        c.close()
+        return [x["id"] for x in json.loads(saved["targets"])], saved["sources"].split(",")
+
+    def test_prowlarr_down_when_opened_keeps_the_sites(self):
+        self.assertEqual(self.round_trip({"side_effect": OSError("down")}, {"return_value": self.idx})[0], [2, 3])
+
+    def test_empty_list_when_opened_keeps_the_sites(self):
+        self.assertEqual(self.round_trip({"return_value": []}, {"return_value": self.idx})[0], [2, 3])
+
+    def test_parent_name_stays_as_typed(self):
+        ids, sources = self.round_trip({"return_value": self.idx}, {"return_value": self.idx})
+        self.assertEqual((ids, sorted(sources)), ([2, 3], ["a.example.net", "example.org"]))
+
+    def test_all_sites_can_still_be_unticked(self):
+        self.assertEqual(self.round_trip({"return_value": self.idx}, {"return_value": self.idx},
+                                         lambda f: {k: v for k, v in f.items() if k != "tgt"})[0], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.9] - 2026-12-22
+
+### Fixed
+- Settings: when Prowlarr did not answer while the page was opened but did when it was saved, all picked sites were
+  cleared. They are kept now, and the page says so.
+- Settings: a source tracker typed as a parent name (`example.org`) was replaced by the hosts seen that day at the next save,
+  so torrents from its other hosts were no longer searched. The name stays as typed.
+- `VERIFY=spot`: a result whose sample pieces differ from your files was counted as a match, and the other results of that
+  search were not tried.
+
 ## [0.5.8] - 2026-12-22
 
 ### Added

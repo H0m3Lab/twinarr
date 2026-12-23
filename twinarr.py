@@ -42,7 +42,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.5.8"
+VERSION = "0.5.9"
 USER_AGENT = f"Twinarr/{VERSION}"
 # qBittorrent's own state names. Only finished, seeding torrents are searched; a torrent in a checking state is not judged yet.
 SEEDING_STATES = {"uploading", "stalledUP", "forcedUP", "queuedUP"}
@@ -866,7 +866,11 @@ def run_once(cfg, qb, db):
                 outcome = "match"
                 log.info("[%s] MATCH %s", target, src["name"])
                 try:
-                    if cfg.mode == "inject" and inject_twin(cfg, qb, db, seed_limits, target, url, src, data, h, files):
+                    if cfg.mode == "inject":
+                        if not inject_twin(cfg, qb, db, seed_limits, target, url, src, data, h, files):
+                            outcome = "mismatch"   # its data differs (VERIFY=spot): no match, another result may be one
+                            found -= 1
+                            continue
                         known.add(h)
                         added += 1
                 except AddRefused as e:  # nothing was added or recorded, so the next run tries it again
@@ -1271,14 +1275,18 @@ def settings_page(msg=""):
     except Exception as e:
         hosts = {}
         errors.append(f"Could not read qBittorrent: {redact(str(e))}")
+    idx_failed = False
     try:
         idx = prowlarr_indexers(cfg)
     except Exception as e:
-        idx = []
+        idx, idx_failed = [], True
         errors.append(f"Could not read Prowlarr: {redact(str(e))}")
-    for s in cfg.sources:  # keep picked hosts visible even with no torrent right now
-        if not any(host_in(h, [s]) for h in hosts):
-            hosts[s] = 0
+    # A picked name stays as it was typed. "example.org" stands for all its hosts: ticking those seen today instead would
+    # drop the others at the next save. Also shown with no torrent right now.
+    for s in cfg.sources:
+        if s not in hosts:
+            under = [h for h in hosts if host_in(h, [s]) and h not in cfg.sources]
+            hosts[s] = sum(hosts.pop(h) for h in under)
     src_rows = "".join(
         f"<tr><td><input type='checkbox' name='src' value='{esc(h)}' id='s{i}'"
         f"{' checked' if host_in(h, cfg.sources) else ''}></td>"
@@ -1290,10 +1298,14 @@ def settings_page(msg=""):
         tgt = ("<p class='mut'>Set <code>PROWLARR_URL</code> and <code>PROWLARR_APIKEY</code> to pick sites here. "
                f"Now using TARGETS from the environment: <b>{esc(', '.join(picked) or 'none')}</b>.</p>")
     else:
-        tgt = "<table><tr><th></th><th>Indexer (Prowlarr)</th></tr>" + ("".join(
+        # tgt_shown: only a page that could list the sites may change them (see save_settings)
+        tgt = ("" if not idx else "<input type='hidden' name='tgt_shown' value='1'>") + \
+            "<table><tr><th></th><th>Indexer (Prowlarr)</th></tr>" + ("".join(
             f"<tr><td><input type='checkbox' name='tgt' value='{x['id']}' id='t{x['id']}'"
             f"{' checked' if x['name'].lower() in picked else ''}></td><td><label for='t{x['id']}'>{esc(x['name'])}</label></td></tr>"
-            for x in idx) or "<tr><td></td><td class='mut'>No torrent indexers in Prowlarr.</td></tr>") + "</table>"
+            for x in idx) or ("<tr><td></td><td class='mut'>" + (
+                "The list can't be shown now. Saving keeps the sites you picked." if idx_failed else "No torrent indexers in Prowlarr.")
+                + "</td></tr>")) + "</table>"
     note = f"<div class='note'>{esc(msg)}</div>" if msg else ""
     errs = "".join(f"<div class='warn'>{esc(e)}</div>" for e in errors)
     sel = lambda v: " selected" if cfg.mode == v else ""  # noqa: E731
@@ -1312,7 +1324,8 @@ def settings_page(msg=""):
 
 
 # Everything from the form is checked against a pattern or against Prowlarr's own list. When Prowlarr cannot be read
-# nothing is saved, so a hiccup cannot wipe the chosen sites.
+# nothing is saved, and a page that was shown without the list leaves the sites alone: a hiccup cannot wipe them.
+# Proven: tests SettingsSave.
 def save_settings(form):
     c = db_conn()
     try:
@@ -1327,7 +1340,7 @@ def save_settings(form):
         rows = [("run_at", run_at), ("mode", mode), ("sources", ",".join(dict.fromkeys(src)))]
         cfg = current_config(c)
         idx = prowlarr_indexers(cfg)
-        if idx is not None:
+        if idx is not None and form.get("tgt_shown"):
             want = {int(x) for x in form.get("tgt", []) if x.isdigit()}
             rows.append(("targets", json.dumps([x for x in idx if x["id"] in want])))
         c.executemany("INSERT OR REPLACE INTO settings VALUES (?,?)", rows)
