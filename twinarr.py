@@ -22,6 +22,7 @@ import base64
 import hashlib
 import hmac
 import html
+import http.client
 import http.cookiejar
 import http.cookies
 import ipaddress
@@ -42,7 +43,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.5.9"
+VERSION = "0.5.10"
 USER_AGENT = f"Twinarr/{VERSION}"
 # qBittorrent's own state names. Only finished, seeding torrents are searched; a torrent in a checking state is not judged yet.
 SEEDING_STATES = {"uploading", "stalledUP", "forcedUP", "queuedUP"}
@@ -591,6 +592,15 @@ def is_timeout(e):
                                            and isinstance(e.reason, TimeoutError))
 
 
+def answer_lost(e):
+    """True when the request may have arrived although no answer did: a timeout, or a connection that broke off.
+    A connection that could not be made at all (refused, unknown host) never reached qBittorrent."""
+    why = e.reason if isinstance(e, urllib.error.URLError) and not isinstance(e, urllib.error.HTTPError) else e
+    if isinstance(why, ConnectionRefusedError):
+        return False
+    return is_timeout(e) or isinstance(why, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, http.client.HTTPException))
+
+
 class AddRefused(RuntimeError):
     """qBittorrent answered, but does not want this .torrent (e.g. it finds it invalid)."""
 
@@ -641,10 +651,16 @@ class QBit:
         return body if raw else (json.loads(body) if body.strip() else None)
 
     def wait_for(self, h, seconds):
-        """The torrent's info once qBittorrent lists it, or None after `seconds`."""
+        """The torrent's info once qBittorrent lists it, or None after `seconds`. A qBittorrent that cannot be reached
+        (it may be restarting) counts as "not listed yet"."""
         deadline = time.time() + seconds
         while True:
-            found = self.torrents(h)
+            try:
+                found = self.torrents(h)
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+                if isinstance(e, urllib.error.HTTPError):
+                    raise
+                found = None
             if found:
                 return found[0]
             if time.time() > deadline:
@@ -677,7 +693,7 @@ class QBit:
                      f'filename="twin.torrent"\r\nContent-Type: application/x-bittorrent\r\n\r\n'.encode()
                      + torrent_bytes + b"\r\n")
         parts.append(f"--{boundary}--\r\n".encode())
-        # never sent twice: a timed-out add may still have been accepted (inject_twin checks)
+        # never sent twice: an add whose answer is lost may still have been accepted (inject_twin checks)
         try:
             body = self._req("/api/v2/torrents/add", data=b"".join(parts), raw=True, retry=False,
                              headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
@@ -899,7 +915,7 @@ def inject_twin(cfg, qb, db, seed_limits, target, url, src, data, h, files):
     qBittorrent). A sample differs -> not added, recorded as a mismatch. Files not
     readable here -> the normal full check.
 
-    An add that times out may still have been accepted (qBittorrent busy hash-checking):
+    An add whose answer is lost (timeout, broken connection) may still have been accepted (qBittorrent busy hash-checking):
     wait for the twin to show up and finish it the same way, so it is never left
     stopped, unchecked and unrecorded."""
     category = cfg.category or src.get("category", "")
@@ -920,9 +936,9 @@ def inject_twin(cfg, qb, db, seed_limits, target, url, src, data, h, files):
     try:
         qb.add_stopped(data, src["save_path"], category, cfg.tag, skip_checking=bool(verified))
     except Exception as e:
-        if not is_timeout(e):
+        if not answer_lost(e):
             raise
-        log.warning("[%s] qBittorrent did not answer the add in time; waiting for the twin to appear", target)
+        log.warning("[%s] qBittorrent did not answer the add; waiting for the twin to appear", target)
         if qb.wait_for(h, cfg.qbit_timeout) is None:
             raise
         log.info("[%s] twin appeared after all, finishing it", target)

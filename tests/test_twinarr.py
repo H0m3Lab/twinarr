@@ -1191,6 +1191,31 @@ class BadIndexerAnswers(unittest.TestCase):
         with self.assertRaises(ConnectionError):
             self.run_with([benc(SINGLE)], self.QB(refuse=[ConnectionError("down")]))
 
+    def test_a_broken_connection_after_the_add_still_finishes_the_twin(self):
+        import http.client
+        import urllib.error
+        for e in (http.client.RemoteDisconnected("gone"), urllib.error.URLError(ConnectionResetError("reset")), TimeoutError()):
+            with self.subTest(e=e):
+                qb = self.QB(refuse=[e])
+                qb.wait_for = lambda h, s: {"hash": h}      # it is in the list after all
+                stats, _, outcome = self.run_with([benc(SINGLE)], qb)
+                self.assertEqual((stats["added"], outcome), (1, ["match"]))
+        qb = t.QBit("http://qb.example", "", "")       # restarting: refuses once, then lists the twin
+        answers = [urllib.error.URLError(ConnectionRefusedError()), [{"hash": "bb"}]]
+        def answer(h):
+            a = answers.pop(0)
+            if isinstance(a, Exception):
+                raise a
+            return a
+        qb.torrents = answer
+        saved, t.time.sleep = t.time.sleep, lambda s: None
+        try:
+            self.assertEqual(qb.wait_for("bb", 60), {"hash": "bb"})
+        finally:
+            t.time.sleep = saved
+        self.assertFalse(t.answer_lost(urllib.error.URLError(ConnectionRefusedError())))
+        self.assertFalse(t.answer_lost(urllib.error.HTTPError("http://qb.example", 500, "x", None, None)))
+
     def test_which_add_answers_are_a_refusal(self):
         import urllib.error
         qb = t.QBit("http://qb.example", "", "")
